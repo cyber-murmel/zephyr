@@ -23,6 +23,16 @@ config PTP_CLOCK_DWC_MAC_DIGITAL_ROLLOVER
 	  rollover mode, where it counts in units of 2^-31 s and rolls over at
 	  2^31.
 
+config PTP_CLOCK_DWC_MAC_FINE_SSINC
+	bool "Fine sub-second increment"
+	help
+	  Increment the sub-second counter by just above one reference clock
+	  period per accumulator overflow (ss_incr = SUBSEC_PER_SEC / rate + 1),
+	  instead of just above two. The timestamp grid is one increment: 12.57 ns
+	  at 80 MHz with binary rollover, 13 ns with digital rollover. The default
+	  addend is then close to full scale, so the fine-update tuning range
+	  shrinks to the headroom the increment rounding leaves.
+
 choice PTP_CLOCK_DWC_MAC_RX_TIMESTAMP
 	prompt "Received frames to timestamp"
 	default PTP_CLOCK_DWC_MAC_RX_TIMESTAMP_PTP if PTP || NET_GPTP

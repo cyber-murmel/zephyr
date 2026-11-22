@@ -133,7 +133,8 @@ static int dwmac_ptp_rate_adjust(const struct device *dev, double ratio)
 	mm_reg_t base = DEVICE_MMIO_GET(eth_dev);
 	uint32_t addend_val;
 
-	if (ratio <= 0.0 || ratio > 2.0) {
+	/* the scaled addend must fit the 32 bit register */
+	if (!(ratio > 0.0) || !((double)data->default_addend * ratio < (double)UINT32_MAX + 1.0)) {
 		return -EINVAL;
 	}
 
@@ -179,11 +180,13 @@ static int dwmac_ptp_init(const struct device *dev)
 	}
 
 	/*
-	 * Increment the sub-second counter by more than two reference clock
-	 * periods per accumulator overflow, so that the default addend stays below
-	 * half scale and any rate ratio up to 2.0 fits the addend register.
+	 * Default: increment by more than two reference clock periods per
+	 * accumulator overflow, so that the default addend stays below half scale
+	 * and any rate ratio up to 2.0 fits the addend register. Fine: just above
+	 * one period.
 	 */
-	ss_incr = (2ULL * DWMAC_PTP_SUBSEC_PER_SEC) / ptp_clk_rate + 1U;
+	ss_incr = ((IS_ENABLED(CONFIG_PTP_CLOCK_DWC_MAC_FINE_SSINC) ? 1ULL : 2ULL) *
+		   DWMAC_PTP_SUBSEC_PER_SEC) / ptp_clk_rate + 1U;
 	if (ss_incr > UINT8_MAX) {
 		LOG_ERR("PTP reference clock of %u Hz is too slow", ptp_clk_rate);
 		return -EINVAL;
@@ -194,14 +197,18 @@ static int dwmac_ptp_init(const struct device *dev)
 	sys_write32(sys_read32(base + DWMAC_PTP_CTRL_REG) | DWMAC_PTP_CTRL_ENABLE,
 		    base + DWMAC_PTP_CTRL_REG);
 
-	/* accumulator overflows per second, then the addend producing that rate */
-	temp = DWMAC_PTP_SUBSEC_PER_SEC / ss_incr;
+	/*
+	 * Addend = 2^32 * (sub-seconds per second) / (ss_incr * rate), in 64 bit: at most 2^63 for the
+	 * numerator, and ss_incr * rate > SUBSEC_PER_SEC keeps the result below 2^32.
+	 */
+	temp = (uint64_t)DWMAC_PTP_SUBSEC_PER_SEC << 32;
 
-	temp = (uint64_t)(temp << 32);
-
-	addend_val = temp / ptp_clk_rate;
+	addend_val = temp / ((uint64_t)ss_incr * ptp_clk_rate);
 
 	data->default_addend = addend_val;
+
+	LOG_INF("PTP clock %u Hz, ss_incr %u, addend 0x%08x, %s rollover", ptp_clk_rate, ss_incr,
+		addend_val, IS_ENABLED(CONFIG_PTP_CLOCK_DWC_MAC_DIGITAL_ROLLOVER) ? "digital" : "binary");
 
 	sys_write32(addend_val, base + DWMAC_PTP_ADDEND_REG);
 	sys_write32(sys_read32(base + DWMAC_PTP_CTRL_REG) | DWMAC_PTP_CTRL_ADDEND_UPDATE,
