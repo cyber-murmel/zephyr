@@ -113,3 +113,49 @@
 		regulator-always-on;
 	};
 };
+
+/*
+ * Gigabit Ethernet: YT8531 on RGMII (TXD0-3 GPIO8-11, TX_CTL 12, TX_CLK 13, RX_CLK 14,
+ * RX_CTL 15, RXD3-0 GPIO16-19), MDC GPIO5, MDIO GPIO6, PHY reset GPIO7 (INT_N GPIO4 unused).
+ * GPIO13/14 are also the TWAI pads of this board file, so an image that enables Ethernet has to
+ * disable twai0. Everything stays disabled here: an application enables it with
+ *
+ *   &eth { status = "okay"; };
+ *   &mdio { status = "okay"; };
+ *   &phy { status = "okay"; };
+ *   &twai0 { status = "disabled"; };
+ */
+&eth {
+	phy-handle = <&phy>;
+	phy-connection-type = "rgmii";
+};
+
+&mdio {
+	pinctrl-0 = <&mdio_default>;
+	pinctrl-names = "default";
+
+	phy: ethernet-phy@0 {
+		compatible = "motorcomm,yt8531";
+		/* PHYAD0-2 straps are pulled down: address 0 */
+		reg = <0>;
+		status = "disabled";
+		/*
+		 * The TX clock is made from a 25 MHz APLL (CONFIG_ETH_ESP32_DWC_RGMII_REF_MHZ),
+		 * which serves 10/100 Mb/s only. Remove this line together with setting that
+		 * option to 125 for gigabit.
+		 */
+		default-speeds = "10BASE Half-Duplex", "10BASE Full-Duplex",
+				 "100BASE Half-Duplex", "100BASE Full-Duplex";
+		reset-gpios = <&gpio0 7 GPIO_ACTIVE_LOW>;
+		reset-assert-duration-us = <10000>;
+		reset-deassertion-timeout-ms = <100>;
+		/*
+		 * The MAC drives TX_CLK in phase with the data, so the PHY adds the TX delay:
+		 * 13 steps of about 150 ps each for 1000 (0xA003 bits 3:0) and for 10/100
+		 * (bits 7:4). The RX clock is delayed by the PHY (0xA001 bit 8).
+		 */
+		motorcomm,rx-clk-delay-enable;
+		motorcomm,tx-delay-sel = <13>;
+		motorcomm,fe-tx-delay-sel = <13>;
+	};
+};

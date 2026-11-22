@@ -49,4 +49,12 @@
 			pinmux = <RMT_OUT0_GPIO60>;
 		};
 	};
+
+	/* YT8531 management interface; the RGMII pads are fixed IOMUX pads the driver sets up. */
+	mdio_default: mdio_default {
+		group1 {
+			pinmux = <ESP32_PINMUX(5, ESP_NOSIG, ESP_EMAC_MDC_O)>,
+				 <ESP32_PINMUX(6, ESP_EMAC_MDI_I, ESP_EMAC_MDO_O)>;
+		};
+	};
 };

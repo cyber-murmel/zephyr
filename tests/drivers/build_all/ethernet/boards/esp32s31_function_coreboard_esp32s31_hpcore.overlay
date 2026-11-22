@@ -1,0 +1,20 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+&eth {
+	status = "okay";
+};
+
+&mdio {
+	status = "okay";
+};
+
+&phy {
+	status = "okay";
+};
+
+/* TWAI shares GPIO13/14 with RGMII TX_CLK/RX_CLK */
+&twai0 {
+	status = "disabled";
+};
