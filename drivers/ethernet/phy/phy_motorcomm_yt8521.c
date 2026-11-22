@@ -17,6 +17,7 @@ LOG_MODULE_REGISTER(phy_motorcomm_yt85xx, CONFIG_PHY_LOG_LEVEL);
 #include <zephyr/device.h>
 #include <zephyr/init.h>
 #include <zephyr/kernel.h>
+#include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/mdio.h>
 #include <zephyr/net/phy.h>
 #include <zephyr/net/mdio.h>
@@ -24,8 +25,10 @@ LOG_MODULE_REGISTER(phy_motorcomm_yt85xx, CONFIG_PHY_LOG_LEVEL);
 
 #include "phy_mii.h"
 
-#define PHY_ID_YT8521 (0x0000011A)
-#define PHY_ID_YT8531 (0x0000E91A)
+/* Full 32 bit IDs (PHYID1:PHYID2), as in Linux drivers/net/phy/motorcomm.c */
+#define PHY_ID_YT8521  (0x0000011A)
+#define PHY_ID_YT8531S (0x4F51E91A) /* with SGMII/fiber, has the 0xA000 register space select */
+#define PHY_ID_YT8531  (0x4F51E91B) /* RGMII/copper only */
 
 /* PHY Specific Status Register */
 #define SPEC_STATUS_REG_DUPLEX_MASK (1U << 13)
@@ -59,6 +62,11 @@ LOG_MODULE_REGISTER(phy_motorcomm_yt85xx, CONFIG_PHY_LOG_LEVEL);
 #define YT8521_RGMII_CONFIG1_REG  0xA003
 #define YT8521_RC1R_RX_DELAY_MASK GENMASK(13, 10)
 #define YT8521_RC1R_TX_DELAY_MASK GENMASK(3, 0)
+#define YT8521_RC1R_FE_TX_DELAY_MASK GENMASK(7, 4)
+
+/* Reset timing used when the devicetree gives a reset-gpios but no timings. */
+#define YT_RESET_ASSERT_US_DEFAULT 10000
+#define YT_RESET_SETTLE_MS_DEFAULT 100
 
 #define YTPHY_WOL_CONFIG_REG 0xA00A
 #define YTPHY_WCR_ENABLE     BIT(3)
@@ -73,10 +81,17 @@ struct mc_ytphy_config {
 	const struct device *mdio;
 	uint8_t rx_delay_sel;
 	uint8_t tx_delay_sel;
+	/* 0xFF: leave the 10/100 TX delay field alone */
+	uint8_t fe_tx_delay_sel;
+	bool rx_clk_delay_enable;
 	enum phy_link_speed default_speeds;
+	struct gpio_dt_spec reset_gpio;
+	uint32_t reset_assert_us;
+	uint32_t reset_settle_ms;
 };
 
 struct mc_ytphy_data {
+	uint32_t id;
 	const struct device *dev;
 	phy_callback_t cb;
 	void *cb_data;
@@ -197,7 +212,8 @@ static int mc_ytphy_cfg_clock_delay(const struct device *dev)
 	uint16_t mask, val = 0;
 	int ret;
 
-	ret = mc_ytphy_modify_ext(dev, YT8521_CHIP_CONFIG_REG, YT8521_CCR_RXC_DLY_EN, 0);
+	ret = mc_ytphy_modify_ext(dev, YT8521_CHIP_CONFIG_REG, YT8521_CCR_RXC_DLY_EN,
+				  cfg->rx_clk_delay_enable ? YT8521_CCR_RXC_DLY_EN : 0);
 	if (ret) {
 		return ret;
 	}
@@ -206,6 +222,11 @@ static int mc_ytphy_cfg_clock_delay(const struct device *dev)
 
 	val |= FIELD_PREP(YT8521_RC1R_RX_DELAY_MASK, cfg->rx_delay_sel);
 	val |= FIELD_PREP(YT8521_RC1R_TX_DELAY_MASK, cfg->tx_delay_sel);
+
+	if (cfg->fe_tx_delay_sel != 0xFF) {
+		mask |= YT8521_RC1R_FE_TX_DELAY_MASK;
+		val |= FIELD_PREP(YT8521_RC1R_FE_TX_DELAY_MASK, cfg->fe_tx_delay_sel);
+	}
 
 	return mc_ytphy_modify_ext(dev, YT8521_RGMII_CONFIG1_REG, mask, val);
 }
@@ -498,29 +519,36 @@ static int mc_ytphy_get_id(const struct device *dev, uint32_t *phy_id)
 {
 	const struct mc_ytphy_config *const config = dev->config;
 	uint32_t val = 0;
+	uint32_t id1 = 0;
+	uint32_t id = 0;
 	bool found = false;
 
 	for (uint32_t cnt = 1000; cnt > 0; cnt--) {
-		if (mc_ytphy_read(dev, MII_PHYID2R, &val) < 0) {
+		if (mc_ytphy_read(dev, MII_PHYID2R, &val) < 0 ||
+		    mc_ytphy_read(dev, MII_PHYID1R, &id1) < 0) {
 			k_msleep(1);
 			continue;
 		}
 
-		if (val == PHY_ID_YT8521 || val == PHY_ID_YT8531) {
+		id = (id1 << 16) | val;
+		if (id == PHY_ID_YT8521 || id == PHY_ID_YT8531 || id == PHY_ID_YT8531S) {
 			found = true;
 			break;
 		}
 	}
 
 	if (!found) {
-		LOG_ERR("PHY (%d) timeout to get PHY ID", config->phy_addr);
+		/* 0xffff / 0x0000 reads: no PHY answers (address, reset or MDIO pads) */
+		LOG_ERR("PHY (%d) timeout to get PHY ID (PHYID1 0x%04x, PHYID2 0x%04x)",
+			config->phy_addr, id1, val);
 		return -EIO;
 	}
 
-	if (phy_id) {
-		*phy_id = val;
-	} else {
-		LOG_INF("PHY (%d) ID:0x%X", config->phy_addr, val);
+	LOG_INF("PHY (%d) ID 0x%08x (%s)", config->phy_addr, id,
+		id == PHY_ID_YT8531 ? "YT8531" : (id == PHY_ID_YT8531S ? "YT8531S" : "YT8521"));
+
+	if (phy_id != NULL) {
+		*phy_id = id;
 	}
 
 	return 0;
@@ -528,6 +556,7 @@ static int mc_ytphy_get_id(const struct device *dev, uint32_t *phy_id)
 
 static int mc_ytphy_init(const struct device *dev)
 {
+	const struct mc_ytphy_config *const cfg = dev->config;
 	struct mc_ytphy_data *const data = dev->data;
 	int ret;
 
@@ -537,12 +566,41 @@ static int mc_ytphy_init(const struct device *dev)
 	data->dev = dev;
 	data->cb = NULL;
 
-	if (mc_ytphy_get_id(dev, NULL)) {
+	if (!device_is_ready(cfg->mdio)) {
+		LOG_ERR("PHY (%d) MDIO device not ready", cfg->phy_addr);
+		return -ENODEV;
+	}
+
+	if (cfg->reset_gpio.port != NULL) {
+		if (!gpio_is_ready_dt(&cfg->reset_gpio)) {
+			LOG_ERR("PHY (%d) reset GPIO not ready", cfg->phy_addr);
+			return -ENODEV;
+		}
+		/* GPIO_OUTPUT_ACTIVE: asserted (reset), polarity from the devicetree flags */
+		ret = gpio_pin_configure_dt(&cfg->reset_gpio, GPIO_OUTPUT_ACTIVE);
+		if (ret < 0) {
+			LOG_ERR("PHY (%d) failed to configure the reset pin (%d)", cfg->phy_addr,
+				ret);
+			return ret;
+		}
+		k_busy_wait(cfg->reset_assert_us);
+		ret = gpio_pin_set_dt(&cfg->reset_gpio, 0);
+		if (ret < 0) {
+			LOG_ERR("PHY (%d) failed to release the reset pin (%d)", cfg->phy_addr,
+				ret);
+			return ret;
+		}
+		k_msleep(cfg->reset_settle_ms);
+	}
+
+	if (mc_ytphy_get_id(dev, &data->id)) {
 		return -EIO;
 	}
 
-	/* set default reg space */
-	mc_ytphy_write_ext(dev, YT8521_REG_SPACE_SELECT_REG, YT8521_RSSR_UTP_SPACE);
+	/* set default reg space; the plain YT8531 is copper only and has no such selection */
+	if (data->id != PHY_ID_YT8531) {
+		mc_ytphy_write_ext(dev, YT8521_REG_SPACE_SELECT_REG, YT8521_RSSR_UTP_SPACE);
+	}
 
 	mc_ytphy_modify_ext(dev, YTPHY_SYNCE_CFG_REG, YT8521_SCR_SYNCE_ENABLE, 0);
 
@@ -598,7 +656,14 @@ static DEVICE_API(ethphy, mc_ytphy_driver_api) = {
 		.mdio = DEVICE_DT_GET(DT_INST_BUS(n)),                                             \
 		.rx_delay_sel = DT_INST_PROP_OR(n, motorcomm_rx_delay_sel, 0),                     \
 		.tx_delay_sel = DT_INST_PROP_OR(n, motorcomm_tx_delay_sel, 0),                     \
+		.fe_tx_delay_sel = DT_INST_PROP_OR(n, motorcomm_fe_tx_delay_sel, 0xFF),            \
+		.rx_clk_delay_enable = DT_INST_PROP(n, motorcomm_rx_clk_delay_enable),             \
 		.default_speeds = PHY_INST_GENERATE_DEFAULT_SPEEDS(n),                             \
+		.reset_gpio = GPIO_DT_SPEC_INST_GET_OR(n, reset_gpios, {0}),                       \
+		.reset_assert_us = DT_INST_PROP_OR(n, reset_assert_duration_us,                    \
+						   YT_RESET_ASSERT_US_DEFAULT),                    \
+		.reset_settle_ms = DT_INST_PROP_OR(n, reset_deassertion_timeout_ms,                \
+						   YT_RESET_SETTLE_MS_DEFAULT),                    \
 	};
 
 #define MC_YTPHY_DATA(n)                                                                           \
