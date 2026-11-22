@@ -134,6 +134,17 @@ int ssh_server_start(struct ssh_server *sshd,
 		     void *user_data);
 
 /**
+ * @brief Set the banner that servers send to users before they authenticate
+ *
+ * Without a call the banner is "Welcome to Zephyr OS build <version>" and
+ * @kconfig{CONFIG_SSH_DEFAULT_INFO_BANNER}.
+ *
+ * @param banner Text of the banner. An empty string sends none, NULL
+ *        restores the default. The string must stay valid.
+ */
+void ssh_server_set_banner(const char *banner);
+
+/**
  * @brief Stop an SSH server
  *
  * @param sshd Pointer to the SSH server instance to stop.

@@ -14,6 +14,7 @@ LOG_MODULE_DECLARE(ssh, CONFIG_SSH_LOG_LEVEL);
 
 #include <zephyr/net/ssh/server.h>
 
+#include "ssh_auth.h"
 #include "ssh_connection.h"
 #include "ssh_transport.h"
 
@@ -31,6 +32,18 @@ void ssh_server_foreach(ssh_service_server_cb_t cb, void *user_data)
 			cb(sshd, i, user_data);
 		}
 	}
+}
+
+static const char *banner_override;
+
+void ssh_server_set_banner(const char *banner)
+{
+	banner_override = banner;
+}
+
+const char *ssh_server_banner_override(void)
+{
+	return banner_override;
 }
 
 struct ssh_server *ssh_server_instance(int instance)

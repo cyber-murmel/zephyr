@@ -544,13 +544,24 @@ static int send_userauth_banner(struct ssh_transport *transport)
 	static const struct ssh_string zephyr_ssh_banner =
 		SSH_STRING_LITERAL(ZEPHYR_SSH_BANNER INFO_BANNER);
 	static const struct ssh_string language_tag = SSH_STRING_LITERAL("");
+	const char *override = ssh_server_banner_override();
+	struct ssh_string banner = zephyr_ssh_banner;
 	int ret;
 
 	SSH_PAYLOAD_BUF(payload, transport->tx_buf);
 
+	if (override != NULL) {
+		if (override[0] == '\0') {
+			/* No banner */
+			return 0;
+		}
+
+		banner = (struct ssh_string){.len = strlen(override), .data = override};
+	}
+
 	if (!ssh_payload_skip_bytes(&payload, SSH_PKT_MSG_ID_OFFSET) ||
 	    !ssh_payload_write_byte(&payload, SSH_MSG_USERAUTH_BANNER) ||
-	    !ssh_payload_write_string(&payload, &zephyr_ssh_banner) ||
+	    !ssh_payload_write_string(&payload, &banner) ||
 	    !ssh_payload_write_string(&payload, &language_tag)) {
 		return -ENOBUFS;
 	}

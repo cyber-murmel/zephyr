@@ -17,6 +17,9 @@ int ssh_auth_send_userauth_request_password(struct ssh_transport *transport,
 					    const char *password);
 #endif
 
+/* The text of ssh_server_set_banner(), or NULL */
+const char *ssh_server_banner_override(void);
+
 int ssh_auth_process_msg(struct ssh_transport *transport,
 			 uint8_t msg_id, struct ssh_payload *rx_pkt);
 
