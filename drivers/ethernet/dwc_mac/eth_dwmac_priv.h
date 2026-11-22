@@ -164,6 +164,19 @@ struct dwmac_priv {
 	uint16_t rx_bytes;
 
 	struct k_fifo tx_queue;
+#if defined(CONFIG_ETH_DWMAC_TX_FAST)
+	/* completion of the frame whose last descriptor is this one, see dwmac_send_frames() */
+	struct {
+		void (*done)(void *arg);
+		void *arg;
+		/* a frame of dwmac_send_frames(), done or not: not the stack's net_pkt */
+		bool raw;
+	} tx_cb[NB_TX_DESCS];
+#endif
+#if CONFIG_ETH_DWMAC_TX_IRQ_EVERY > 1
+	unsigned int tx_irq_count;
+	struct k_timer reap_timer;
+#endif
 
 	K_KERNEL_STACK_MEMBER(rx_refill_thread_stack, RX_REFILL_STACK_SIZE);
 	struct k_thread rx_refill_thread;
@@ -1525,6 +1538,7 @@ extern const struct ethernet_api dwmac_api;
 #define DWMAC_DMASR_TBUS   BIT(2)
 #define DWMAC_DMASR_RI     BIT(6)
 #define DWMAC_DMASR_RBUS   BIT(7)
+#define DWMAC_DMASR_UNF    BIT(5)
 #define DWMAC_DMASR_AIS    BIT(15)
 
 /* DMA operation mode bits */
@@ -1553,6 +1567,7 @@ extern const struct ethernet_api dwmac_api;
 /* DMA interrupt enable bits */
 #define DWMAC_DMAIER_TIE   BIT(0)
 #define DWMAC_DMAIER_TBUIE BIT(2)
+#define DWMAC_DMAIER_UNFIE BIT(5)
 #define DWMAC_DMAIER_RIE   BIT(6)
 #define DWMAC_DMAIER_RBUIE BIT(7)
 #define DWMAC_DMAIER_AISE  BIT(15)

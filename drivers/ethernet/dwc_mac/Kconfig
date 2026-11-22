@@ -63,6 +63,16 @@ config ETH_ESP32_DWC_RGMII_REF_MHZ
 	  100 Mb/s only. A link at a speed the clock cannot serve is kept without carrier, so with
 	  a lower value limit the PHY's default-speeds to 10/100 in the devicetree.
 
+config ETH_ESP32_DWC_TX_THRESHOLD
+	int "ESP32-P4/S31 transmit start threshold (DMAOMR TTC code, 0..7)"
+	depends on ETH_ESP32_DWC_ETHER_1000 && (SOC_SERIES_ESP32P4 || SOC_SERIES_ESP32S31)
+	range 0 7
+	default 0
+	help
+	  Bytes in the 256 B transmit FIFO before the MAC starts a frame: 0 is 64, 1 128, 2 192,
+	  3 256, 4 40, 5 32, 6 24, 7 16. A higher value protects against underflow (the MMC counter
+	  "tx underflow" of "net stats") at gigabit and costs latency.
+
 config ETH_XMC_DWC_ETHER_1000
 	bool "Driver for DWC Ethernet MAC-based XMC4XXX"
 	depends on !ETH_XMC4XXX
@@ -196,6 +206,31 @@ config DWMAC_NB_TX_DESCS
 	  dropped.
 
 	  Fragment size is influenced by CONFIG_NET_BUF_DATA_SIZE.
+
+config ETH_DWMAC_TX_FAST
+	bool "Transmit of prepared frames without a net_pkt (eth_dwmac_fast.h)"
+	depends on ETH_DWC_ETHER_1000_CORE
+	help
+	  Adds dwmac_send_frames(): one descriptor per frame in one or two DMA buffers of the
+	  caller, a batch behind one poll demand, a completion callback per frame. The stack's own
+	  transmit keeps working beside it.
+
+config ETH_DWMAC_TX_IRQ_EVERY
+	int "Transmit completion interrupt on every Nth frame"
+	depends on ETH_DWC_ETHER_1000_CORE
+	range 1 64
+	default 1
+	help
+	  1 is an interrupt for each frame. A higher number reaps the frames in between with the
+	  interrupt after them (and a 1 ms timer for a last frame that has none), which costs less
+	  CPU at high frame rates. Frames of the stack stay queued up to that long.
+
+config ETH_DWMAC_TX_RAMFUNC
+	bool "Run the transmit and interrupt code from internal RAM"
+	depends on ETH_DWC_ETHER_1000_CORE && SOC_FAMILY_ESPRESSIF_ESP32
+	help
+	  Places dwmac_send(), dwmac_send_frames(), the reaping and the interrupt handler in
+	  internal RAM (IRAM_ATTR), off the instruction cache of the flash.
 
 config DWMAC_NB_RX_DESCS
 	int "Number of entries in the receive descriptor ring"

@@ -19,6 +19,7 @@ LOG_MODULE_REGISTER(dwmac_core, CONFIG_ETHERNET_LOG_LEVEL);
 #include <zephyr/sys/device_mmio.h>
 #include <ethernet/eth_stats.h>
 
+#include <zephyr/drivers/ethernet/eth_dwmac_fast.h>
 #include "eth_dwmac_priv.h"
 #include "../eth.h"
 
@@ -102,15 +103,41 @@ static __maybe_unused unsigned int net_pkt_get_nbfrags(struct net_pkt *pkt)
 	return nbfrags;
 }
 
-#define TDES0_FLAGS_DEFAULT (TDES0_IC | \
-	(IS_ENABLED(CONFIG_ETH_DWC_ETHER_TX_HW_CHECKSUM_EN) ? TDES0_CIC : 0U))
+#define TDES0_FLAGS_CSUM (IS_ENABLED(CONFIG_ETH_DWC_ETHER_TX_HW_CHECKSUM_EN) ? TDES0_CIC : 0U)
 
-static int dwmac_send(const struct device *dev, struct net_pkt *pkt)
+#if defined(CONFIG_ETH_DWMAC_TX_RAMFUNC)
+#include <esp_attr.h>
+#define DWMAC_TX_FUNC IRAM_ATTR
+#else
+#define DWMAC_TX_FUNC
+#endif
+
+/*
+ * Interrupt on completion for the frame being queued (called with the lock held): every frame, or
+ * one in CONFIG_ETH_DWMAC_TX_IRQ_EVERY. Frames in between are reaped by the next interrupt or by
+ * the 1 ms reap timer; a send does not reap, so the ring must be larger than the interval.
+ */
+BUILD_ASSERT(CONFIG_ETH_DWMAC_TX_IRQ_EVERY < CONFIG_DWMAC_NB_TX_DESCS,
+	     "the transmit interrupt interval must be below the number of transmit descriptors");
+static inline uint32_t dwmac_tx_ic(struct dwmac_priv *p)
+{
+#if CONFIG_ETH_DWMAC_TX_IRQ_EVERY > 1
+	if (++p->tx_irq_count < CONFIG_ETH_DWMAC_TX_IRQ_EVERY) {
+		return 0U;
+	}
+	p->tx_irq_count = 0U;
+#else
+	ARG_UNUSED(p);
+#endif
+	return TDES0_IC;
+}
+
+static DWMAC_TX_FUNC int dwmac_send(const struct device *dev, struct net_pkt *pkt)
 {
 	struct dwmac_priv *p = dev->data;
 	unsigned int d_idx, first_d_idx;
 	struct dwmac_dma_desc *d;
-	uint32_t des0_flags;
+	uint32_t des0_flags, flags_default;
 
 	LOG_DBG("pkt len/frags=%zu/%u", net_pkt_get_len(pkt), net_pkt_get_nbfrags(pkt));
 
@@ -135,13 +162,15 @@ static int dwmac_send(const struct device *dev, struct net_pkt *pkt)
 		}
 	}
 
-	/* the head index is claimed and the descriptors are filled under the lock: a second sender
-	 * (a thread of the application beside the stack's) takes its own descriptors
+	/*
+	 * The head index is claimed and the descriptors are filled under the lock: this runs
+	 * beside dwmac_send_frames() and the reaping.
 	 */
 	K_SPINLOCK(&p->spinlock) {
+		flags_default = TDES0_FLAGS_CSUM | dwmac_tx_ic(p);
 		first_d_idx = p->tx_desc_head;
 		d_idx = first_d_idx;
-		des0_flags = TDES0_FLAGS_DEFAULT;
+		des0_flags = flags_default;
 
 		NET_PKT_FRAG_FOR_EACH(pkt, frag) {
 			LOG_DBG("tx frag %p len=%zu", frag, frag->len);
@@ -150,6 +179,10 @@ static int dwmac_send(const struct device *dev, struct net_pkt *pkt)
 
 			d = &p->tx_descs[d_idx];
 			d->des0 = des0_flags;
+#if defined(CONFIG_ETH_DWMAC_TX_FAST)
+			p->tx_cb[d_idx].done = NULL;
+			p->tx_cb[d_idx].raw = false;
+#endif
 
 			if (d_idx == NB_TX_DESCS - 1) {
 				d->des0 |= TDES0_TER;
@@ -165,7 +198,7 @@ static int dwmac_send(const struct device *dev, struct net_pkt *pkt)
 				sys_cache_data_flush_range(frag->data, frag->len);
 			}
 
-			des0_flags = TDES0_OWN | TDES0_FLAGS_DEFAULT;
+			des0_flags = TDES0_OWN | flags_default;
 			INC_WRAP(d_idx, NB_TX_DESCS);
 
 			if (frag->frags == NULL) {
@@ -197,7 +230,83 @@ static int dwmac_send(const struct device *dev, struct net_pkt *pkt)
 	return 0;
 }
 
-static void dwmac_tx_release(const struct device *dev)
+#if defined(CONFIG_ETH_DWMAC_TX_FAST)
+/*
+ * Frames made by the caller in one or two DMA buffers, one descriptor each, no net_pkt. A frame
+ * the ring has no descriptor for ends the batch. One poll demand for the whole batch.
+ */
+DWMAC_TX_FUNC int dwmac_send_frames(const struct device *dev, const struct dwmac_tx_frame *f,
+				    unsigned int n)
+{
+	struct dwmac_priv *p = dev->data;
+	unsigned int got = 0U, first_d_idx = 0U, d_idx;
+
+	while (got < n && k_sem_take(&p->free_tx_descs, K_NO_WAIT) == 0) {
+		got++;
+	}
+	if (got == 0U) {
+		return 0;
+	}
+	K_SPINLOCK(&p->spinlock) {
+		first_d_idx = p->tx_desc_head;
+		d_idx = first_d_idx;
+		for (unsigned int k = 0; k < got; k++) {
+			struct dwmac_dma_desc *d = &p->tx_descs[d_idx];
+
+			sys_cache_data_flush_range((void *)f[k].b1, f[k].l1);
+			d->des0 = TDES0_FLAGS_CSUM | dwmac_tx_ic(p) | TDES0_FS | TDES0_LS |
+				  (d_idx == NB_TX_DESCS - 1 ? TDES0_TER : 0U);
+			d->des1 = FIELD_PREP(TDES1_TBS1, f[k].l1);
+			d->des2 = phys_lo32((void *)f[k].b1);
+			if (f[k].l2 != 0U) {
+				sys_cache_data_flush_range((void *)f[k].b2, f[k].l2);
+				d->des1 |= FIELD_PREP(TDES1_TBS2, f[k].l2);
+				d->des3 = phys_lo32((void *)f[k].b2);
+			}
+			p->tx_cb[d_idx].done = f[k].done;
+			p->tx_cb[d_idx].arg = f[k].arg;
+			p->tx_cb[d_idx].raw = true;
+			INC_WRAP(d_idx, NB_TX_DESCS);
+		}
+		p->tx_desc_head = d_idx;
+		barrier_dmem_fence_full();
+		d_idx = first_d_idx;
+		for (unsigned int k = 0; k < got; k++) {
+			p->tx_descs[d_idx].des0 |= TDES0_OWN;
+			INC_WRAP(d_idx, NB_TX_DESCS);
+		}
+		barrier_dmem_fence_full();
+		DWMAC_REG_WRITE(DWMAC_DMATPDR, 0);
+	}
+	return (int)got;
+}
+
+unsigned int dwmac_tx_free(const struct device *dev)
+{
+	struct dwmac_priv *p = dev->data;
+
+	return k_sem_count_get(&p->free_tx_descs);
+}
+
+/* Frames are queued and none has completed for a while: start the DMA if it stopped. */
+void dwmac_tx_poll(const struct device *dev)
+{
+	struct dwmac_priv *p = dev->data;
+
+	K_SPINLOCK(&p->spinlock) {
+		if (p->tx_desc_tail != p->tx_desc_head) {
+			DWMAC_REG_WRITE(DWMAC_DMATPDR, 0);
+		}
+	}
+}
+
+uint32_t dwmac_tx_underflows(const struct device *dev)
+{
+	return DWMAC_REG_READ(DWMAC_MMC_TX_UNDERFLOW_ERROR_PACKETS);
+}
+#endif /* CONFIG_ETH_DWMAC_TX_FAST */
+
+static DWMAC_TX_FUNC void dwmac_tx_release(const struct device *dev)
 {
 	struct dwmac_priv *p = dev->data;
 	unsigned int d_idx, freed = 0U;
@@ -215,7 +324,27 @@ static void dwmac_tx_release(const struct device *dev)
 		}
 
 		if ((des0 & TDES0_LS) != 0U) {
-			struct net_pkt *pkt = k_fifo_get(&p->tx_queue, K_NO_WAIT);
+			struct net_pkt *pkt;
+
+#if defined(CONFIG_ETH_DWMAC_TX_FAST)
+			if (p->tx_cb[d_idx].raw) {
+				/* a frame of dwmac_send_frames(): never the stack's net_pkt,
+				 * whether or not it asked to be told
+				 */
+				void (*done)(void *) = p->tx_cb[d_idx].done;
+
+				p->tx_cb[d_idx].done = NULL;
+				p->tx_cb[d_idx].raw = false;
+				if (done != NULL) {
+					done(p->tx_cb[d_idx].arg);
+				}
+				if ((des0 & TDES0_ES) != 0U) {
+					eth_stats_update_errors_tx(p->iface);
+				}
+				goto next;
+			}
+#endif
+			pkt = k_fifo_get(&p->tx_queue, K_NO_WAIT);
 
 			if (pkt != NULL) {
 				LOG_DBG("pkt len/frags=%zu/%u", net_pkt_get_len(pkt),
@@ -242,17 +371,36 @@ static void dwmac_tx_release(const struct device *dev)
 				eth_stats_update_errors_tx(p->iface);
 			}
 		}
-
+#if defined(CONFIG_ETH_DWMAC_TX_FAST)
+next:
+#endif
 		freed++;
 	}
 
 	p->tx_desc_tail = d_idx;
+#if defined(CONFIG_ETH_DWMAC_TX_FAST)
+	if (d_idx != p->tx_desc_head) {
+		/* frames are queued behind the one the MAC is on: a DMA that
+		 * stopped on an underflow (a suspended transmit) starts again
+		 * on a poll demand
+		 */
+		DWMAC_REG_WRITE(DWMAC_DMATPDR, 0);
+	}
+#endif
 	k_spin_unlock(&p->spinlock, key);
 
 	while (freed-- > 0U) {
 		k_sem_give(&p->free_tx_descs);
 	}
 }
+
+#if CONFIG_ETH_DWMAC_TX_IRQ_EVERY > 1
+/* Frames without a completion interrupt: whatever the last interrupt left is reaped here. */
+static void dwmac_reap_timer(struct k_timer *t)
+{
+	dwmac_tx_release(k_timer_user_data_get(t));
+}
+#endif
 
 #if defined(CONFIG_PTP_CLOCK_DWC_MAC)
 static void dwmac_receive_timestamp(struct net_pkt *pkt, struct dwmac_dma_desc *d)
@@ -423,7 +571,7 @@ static void dwmac_rx_refill_thread(void *arg1, void *unused1, void *unused2)
 	}
 }
 
-void dwmac_isr(const struct device *dev)
+DWMAC_TX_FUNC void dwmac_isr(const struct device *dev)
 {
 	uint32_t status;
 
@@ -432,6 +580,15 @@ void dwmac_isr(const struct device *dev)
 
 	LOG_DBG("DMA status 0x%08x", status);
 
+#if defined(CONFIG_ETH_DWMAC_TX_FAST)
+	/* An underflow suspends the transmit: reap what is done and poll for the rest. No log line,
+	 * one per underflow would flood the log (the MMC counts them).
+	 */
+	if ((status & DWMAC_DMASR_UNF) != 0) {
+		status &= ~(uint32_t)DWMAC_DMASR_AIS;
+		dwmac_tx_release(dev);
+	}
+#endif
 	if ((status & DWMAC_DMASR_AIS) != 0) {
 		LOG_ERR("abnormal interrupt status (0x%08x)", status);
 	}
@@ -556,6 +713,11 @@ static void dwmac_iface_init(struct net_if *iface)
 	k_sem_init(&p->free_tx_descs, NB_TX_DESCS - 1, NB_TX_DESCS - 1);
 	k_sem_init(&p->free_rx_descs, NB_RX_DESCS - 1, NB_RX_DESCS - 1);
 	k_fifo_init(&p->tx_queue);
+#if CONFIG_ETH_DWMAC_TX_IRQ_EVERY > 1
+	k_timer_init(&p->reap_timer, dwmac_reap_timer, NULL);
+	k_timer_user_data_set(&p->reap_timer, (void *)dev);
+	k_timer_start(&p->reap_timer, K_MSEC(1), K_MSEC(1));
+#endif
 
 	net_if_set_link_addr(iface, p->mac_addr, sizeof(p->mac_addr), NET_LINK_ETHERNET);
 	dwmac_set_mac_addr(dev, p->mac_addr);
@@ -586,6 +748,12 @@ static void dwmac_iface_init(struct net_if *iface)
 			DWMAC_DMAIER_NISE |
 			DWMAC_DMAIER_RIE |
 			DWMAC_DMAIER_TIE |
+#if defined(CONFIG_ETH_DWMAC_TX_FAST)
+			/* a transmit underflow suspends the DMA: the interrupt tells
+			 * (EMAC DMAIER bit 5, dmain_uie in the HAL's emac_dma_struct.h)
+			 */
+			DWMAC_DMAIER_UNFIE |
+#endif
 			DWMAC_DMAIER_AISE);
 
 	DWMAC_REG_WRITE(DWMAC_DMAOMR,

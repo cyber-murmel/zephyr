@@ -73,6 +73,8 @@ PINCTRL_DT_INST_DEFINE(0);
 	X(TX_BROADCAST_PACKETS_GOOD)                                                               \
 	X(TX_MULTICAST_PACKETS_GOOD)                                                               \
 	X(TX_UNDERFLOW_ERROR_PACKETS)                                                              \
+	X(TX_PAUSE_PACKETS)                                                                        \
+	X(RX_PAUSE_PACKETS)                                                                        \
 	X(TX_CARRIER_ERROR_PACKETS)                                                                \
 	X(RX_PACKETS_COUNT_GOOD_BAD)                                                               \
 	X(RX_OCTET_COUNT_GOOD_BAD)                                                                 \
@@ -397,7 +399,9 @@ int dwmac_platform_init(const struct device *dev)
 	 * frame, so no TX checksum offload either, see ETH_DWC_ETHER_TX_HW_CHECKSUM).
 	 */
 	/* Enable OSF (Operate on Second Frame) to improve performance */
-	DWMAC_REG_WRITE(DWMAC_DMAOMR, DWMAC_DMAOMR_OSF | FIELD_PREP(DWMAC_DMAOMR_RTC, 0x3));
+	DWMAC_REG_WRITE(DWMAC_DMAOMR,
+			DWMAC_DMAOMR_OSF | FIELD_PREP(DWMAC_DMAOMR_RTC, 0x3) |
+			FIELD_PREP(DWMAC_DMAOMR_TTC, CONFIG_ETH_ESP32_DWC_TX_THRESHOLD));
 #endif
 
 #ifdef CONFIG_SOC_SERIES_ESP32S31
