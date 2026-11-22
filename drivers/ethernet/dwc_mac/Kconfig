@@ -215,6 +215,21 @@ config ETH_DWMAC_TX_FAST
 	  caller, a batch behind one poll demand, a completion callback per frame. The stack's own
 	  transmit keeps working beside it.
 
+config ETH_DWMAC_RX_FAST
+	bool "Receive hook for frames before any net_pkt exists (eth_dwmac_fast.h)"
+	depends on ETH_DWC_ETHER_1000_CORE
+	help
+	  Adds dwmac_rx_hook_set(): the application sees every good frame that is complete in one
+	  descriptor in the receive interrupt, before a net_pkt is allocated, and claims it (it
+	  then owns the buffer) or leaves it to the stack. A callback after each interrupt's
+	  batch, counters of the receive path (dwmac_rx_stats_get()). Without a hook, or with
+	  this off, the receive path is the stack's alone.
+
+	  There is one hook per device: an application with several users registers one hook and
+	  multiplexes. A frame has a hardware timestamp (CONFIG_PTP_CLOCK_DWC_MAC) only if the MAC
+	  stamps it: PTP event messages, or every frame with
+	  CONFIG_PTP_CLOCK_DWC_MAC_RX_TIMESTAMP_ALL (a custom EtherType needs that).
+
 config ETH_DWMAC_TX_IRQ_EVERY
 	int "Transmit completion interrupt on every Nth frame"
 	depends on ETH_DWC_ETHER_1000_CORE
@@ -230,7 +245,8 @@ config ETH_DWMAC_TX_RAMFUNC
 	depends on ETH_DWC_ETHER_1000_CORE && SOC_FAMILY_ESPRESSIF_ESP32
 	help
 	  Places dwmac_send(), dwmac_send_frames(), the reaping and the interrupt handler in
-	  internal RAM (IRAM_ATTR), off the instruction cache of the flash.
+	  internal RAM (IRAM_ATTR), off the instruction cache of the flash, and with
+	  ETH_DWMAC_RX_FAST the receive path too.
 
 config DWMAC_NB_RX_DESCS
 	int "Number of entries in the receive descriptor ring"

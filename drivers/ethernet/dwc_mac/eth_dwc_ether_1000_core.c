@@ -24,6 +24,8 @@ LOG_MODULE_REGISTER(dwmac_core, CONFIG_ETHERNET_LOG_LEVEL);
 #include "../eth.h"
 
 #define RX_FRAG_SIZE  CONFIG_NET_BUF_DATA_SIZE
+/* interrupts between two reads of the missed frame counter (a power of two): it wraps at 65536 */
+#define RX_STATS_POLL 256U
 #define TX_AVAIL_WAIT K_MSEC(1)
 
 #define INC_WRAP(idx, size) ((idx) = ((idx) + 1) % (size))
@@ -110,6 +112,13 @@ static __maybe_unused unsigned int net_pkt_get_nbfrags(struct net_pkt *pkt)
 #define DWMAC_TX_FUNC IRAM_ATTR
 #else
 #define DWMAC_TX_FUNC
+#endif
+
+/* The receive path with the hook runs from the same place as the transmit and the interrupt. */
+#if defined(CONFIG_ETH_DWMAC_RX_FAST)
+#define DWMAC_RX_FUNC DWMAC_TX_FUNC
+#else
+#define DWMAC_RX_FUNC
 #endif
 
 /*
@@ -427,7 +436,142 @@ static void dwmac_receive_timestamp(struct net_pkt *pkt __unused, struct dwmac_d
 }
 #endif /* CONFIG_PTP_CLOCK_DWC_MAC */
 
-static void dwmac_receive(const struct device *dev)
+#if defined(CONFIG_ETH_DWMAC_RX_FAST) && defined(CONFIG_PTP_CLOCK_DWC_MAC)
+/* The hardware stamp of a frame for the hook, as dwmac_receive_timestamp() reads it. */
+static void dwmac_rx_frame_timestamp(struct dwmac_rx_frame *f, const struct dwmac_dma_desc *d)
+{
+	uint32_t sec, subsec;
+
+#if defined(CONFIG_ETH_DWC_ETHER_1000_CORE_EDFE)
+	if ((d->des0 & RDES0_TSV) == 0U) {
+		return;
+	}
+	sec = d->des7;
+	subsec = d->des6;
+#else
+	if (d->des2 == UINT32_MAX && d->des3 == UINT32_MAX) {
+		return;
+	}
+	sec = d->des3;
+	subsec = d->des2;
+#endif
+	f->timestamp_sec = sec;
+	f->timestamp_subsec = subsec;
+	f->timestamp_ns = (uint64_t)sec * NSEC_PER_SEC + DWMAC_PTP_SUBSEC_TO_NS(subsec);
+	f->timestamp_valid = true;
+}
+#endif
+
+#if defined(CONFIG_ETH_DWMAC_RX_FAST)
+/*
+ * Show the frame of one descriptor to the hook, before any net_pkt exists. The receive path
+ * holds no lock, so the hook may send. A claimed buffer leaves the ring slot (the refill puts a
+ * new one in), so nothing here touches it again.
+ */
+static DWMAC_RX_FUNC bool dwmac_rx_offer(const struct device *dev, unsigned int d_idx,
+					 uint32_t des0, dwmac_rx_hook_t hook, void *user)
+{
+	struct dwmac_priv *p = dev->data;
+	struct net_buf *frag = p->rx_frags[d_idx];
+	uint16_t len = RX_LEN_FROM_RDES0(des0);
+	struct dwmac_rx_frame f;
+
+	if (len == 0U || len > frag->size) {
+		return false;
+	}
+	sys_cache_data_invd_range(frag->data, len);
+	frag->len = len;
+	f.data = frag->data;
+	f.len = len;
+	f.buf = frag;
+	f.timestamp_valid = false;
+	f.timestamp_ns = 0U;
+	f.timestamp_sec = 0U;
+	f.timestamp_subsec = 0U;
+#if defined(CONFIG_PTP_CLOCK_DWC_MAC)
+	dwmac_rx_frame_timestamp(&f, &p->rx_descs[d_idx]);
+#endif
+	p->rx_stats.offered++;
+	if (!hook(dev, &f, user)) {
+		return false;
+	}
+	p->rx_stats.claimed++;
+	p->rx_frags[d_idx] = NULL;
+	return true;
+}
+
+int dwmac_rx_hook_set(const struct device *dev, dwmac_rx_hook_t hook, dwmac_rx_batch_t batch_end,
+		      void *user)
+{
+	struct dwmac_priv *p;
+
+	if (dev == NULL) {
+		return -EINVAL;
+	}
+	p = dev->data;
+	if (hook != NULL && p->rx_hook != NULL) {
+		return -EBUSY;
+	}
+	if (hook == NULL) {
+		if (k_is_in_isr()) {
+			return -EDEADLK;
+		}
+		p->rx_hook = NULL;
+		barrier_dmem_fence_full();
+		/* the interrupt sets rx_busy before it reads the hook: it has read NULL or this
+		 * sees the flag, and the interrupt that holds a snapshot clears it when done
+		 */
+		while (atomic_get(&p->rx_busy) != 0) {
+			k_busy_wait(1);
+		}
+		p->rx_batch = NULL;
+		p->rx_user = NULL;
+		return 0;
+	}
+	/* the interrupt reads the hook last: everything it uses is in place by then */
+	p->rx_user = user;
+	p->rx_batch = batch_end;
+	barrier_dmem_fence_full();
+	p->rx_hook = hook;
+	return 0;
+}
+
+/*
+ * Sum the DMA missed frame counter (it clears on read). A counter that wrapped since the last read
+ * sets its overflow bit: it counts a full turn more, so the sums are lower bounds when more than
+ * one turn went by. Read from the interrupt now and then (RX_STATS_POLL) and by the stats call.
+ */
+static DWMAC_RX_FUNC void dwmac_rx_poll_missed(const struct device *dev)
+{
+	struct dwmac_priv *p = dev->data;
+	uint32_t mfboc;
+
+	K_SPINLOCK(&p->spinlock) {
+		mfboc = DWMAC_REG_READ(DWMAC_DMAMFBOCR);
+		p->rx_missed += FIELD_GET(DWMAC_DMAMFBOCR_MISSED, mfboc);
+		if ((mfboc & DWMAC_DMAMFBOCR_MISSED_OVF) != 0U) {
+			p->rx_missed += BIT(16);
+		}
+		p->rx_fifo_overflow += FIELD_GET(DWMAC_DMAMFBOCR_FIFO, mfboc);
+		if ((mfboc & DWMAC_DMAMFBOCR_FIFO_OVF) != 0U) {
+			p->rx_fifo_overflow += BIT(11);
+		}
+	}
+}
+
+void dwmac_rx_stats_get(const struct device *dev, struct dwmac_rx_stats *stats)
+{
+	struct dwmac_priv *p = dev->data;
+
+	dwmac_rx_poll_missed(dev);
+	*stats = p->rx_stats;
+	stats->starved = (uint32_t)atomic_get(&p->rx_starved);
+	stats->missed = p->rx_missed;
+	stats->fifo_overflow = p->rx_fifo_overflow;
+}
+#endif /* CONFIG_ETH_DWMAC_RX_FAST */
+
+static DWMAC_RX_FUNC void dwmac_receive(const struct device *dev)
 {
 	struct dwmac_priv *p = dev->data;
 	struct dwmac_dma_desc *d;
@@ -436,6 +580,19 @@ static void dwmac_receive(const struct device *dev)
 	uint32_t des0;
 	uint16_t bytes_so_far;
 	unsigned int num_frags = 0U;
+#if defined(CONFIG_ETH_DWMAC_RX_FAST)
+	dwmac_rx_hook_t hook;
+	dwmac_rx_batch_t batch;
+	void *user;
+	unsigned int claimed = 0U;
+
+	/* busy first, then the hook: dwmac_rx_hook_set(NULL) waits for the flag */
+	atomic_set(&p->rx_busy, 1);
+	barrier_dmem_fence_full();
+	hook = p->rx_hook;
+	batch = p->rx_batch;
+	user = p->rx_user;
+#endif
 
 	for (d_idx = p->rx_desc_tail; d_idx != p->rx_desc_head;
 	     INC_WRAP(d_idx, NB_RX_DESCS), num_frags++) {
@@ -445,6 +602,18 @@ static void dwmac_receive(const struct device *dev)
 		if ((des0 & RDES0_OWN) != 0U) {
 			break;
 		}
+
+#if defined(CONFIG_ETH_DWMAC_RX_FAST)
+		/* the frame is read after the descriptor said it is the CPU's */
+		barrier_dmem_fence_full();
+		/* a good frame in one descriptor, none half received: the hook's */
+		if (hook != NULL && p->rx_pkt == NULL &&
+		    (des0 & (RDES0_FS | RDES0_LS | RDES0_ES)) == (RDES0_FS | RDES0_LS) &&
+		    dwmac_rx_offer(dev, d_idx, des0, hook, user)) {
+			claimed++;
+			continue;
+		}
+#endif
 
 		if ((des0 & RDES0_FS) != 0U) {
 			p->rx_bytes = 0;
@@ -500,6 +669,11 @@ static void dwmac_receive(const struct device *dev)
 
 	p->rx_desc_tail = d_idx;
 
+#if defined(CONFIG_ETH_DWMAC_RX_FAST)
+	if (num_frags != 0U) {
+		p->rx_stats.irqs++;
+	}
+#endif
 	for (unsigned int i = 0; i < num_frags; i++) {
 		if (IS_ENABLED(CONFIG_ETH_DWMAC_RX_REFILL_IRQ)) {
 			dwmac_rx_refill(dev);
@@ -507,6 +681,15 @@ static void dwmac_receive(const struct device *dev)
 			k_sem_give(&p->free_rx_descs);
 		}
 	}
+#if defined(CONFIG_ETH_DWMAC_RX_FAST)
+	if (claimed != 0U && batch != NULL) {
+		batch(dev, claimed, user);
+	}
+	if (num_frags != 0U && (p->rx_stats.irqs & (RX_STATS_POLL - 1U)) == 0U) {
+		dwmac_rx_poll_missed(dev);
+	}
+	atomic_set(&p->rx_busy, 0);
+#endif
 }
 
 static void dwmac_rx_refill_desc(const struct device *dev, struct net_buf *frag)
@@ -545,7 +728,20 @@ static void dwmac_rx_refill(const struct device *dev)
 	struct dwmac_priv *p = dev->data;
 	struct net_buf *frag;
 
+#if defined(CONFIG_ETH_DWMAC_RX_FAST)
+	frag = net_pkt_get_reserve_rx_data(RX_FRAG_SIZE, K_NO_WAIT);
+	if (frag == NULL) {
+		/* the interrupt's try, or the thread's when it refills alone: not the thread's
+		 * retry of what the interrupt found empty
+		 */
+		if (k_is_in_isr() || !IS_ENABLED(CONFIG_ETH_DWMAC_RX_REFILL_IRQ)) {
+			atomic_inc(&p->rx_starved);
+		}
+		frag = net_pkt_get_reserve_rx_data(RX_FRAG_SIZE, K_FOREVER);
+	}
+#else
 	frag = net_pkt_get_reserve_rx_data(RX_FRAG_SIZE, K_FOREVER);
+#endif
 	if (frag == NULL) {
 		k_sem_give(&p->free_rx_descs);
 		return;

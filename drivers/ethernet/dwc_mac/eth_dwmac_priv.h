@@ -16,6 +16,7 @@
 
 #include <zephyr/devicetree.h>
 #include <zephyr/drivers/clock_control.h>
+#include <zephyr/drivers/ethernet/eth_dwmac_fast.h>
 #include <zephyr/net/ethernet.h>
 #include <zephyr/net/phy.h>
 #include <zephyr/sys/device_mmio.h>
@@ -164,6 +165,19 @@ struct dwmac_priv {
 	uint16_t rx_bytes;
 
 	struct k_fifo tx_queue;
+#if defined(CONFIG_ETH_DWMAC_RX_FAST)
+	/* the receive hook (dwmac_rx_hook_set()), read by the interrupt */
+	bool (*rx_hook)(const struct device *dev, const struct dwmac_rx_frame *frame, void *user);
+	void (*rx_batch)(const struct device *dev, unsigned int claimed, void *user);
+	void *rx_user;
+	/* set while the interrupt may use a snapshot of the hook (dwmac_rx_hook_set() waits) */
+	atomic_t rx_busy;
+	/* written by the interrupt, except rx_starved (interrupt or refill thread) */
+	struct dwmac_rx_stats rx_stats;
+	atomic_t rx_starved;
+	/* DMA missed frame counter reads, summed (it clears on read) */
+	uint32_t rx_missed, rx_fifo_overflow;
+#endif
 #if defined(CONFIG_ETH_DWMAC_TX_FAST)
 	/* completion of the frame whose last descriptor is this one, see dwmac_send_frames() */
 	struct {
@@ -1516,6 +1530,7 @@ extern const struct ethernet_api dwmac_api;
 #define DWMAC_DMASR        (DWMAC_DMA_OFFSET + 0x0014)
 #define DWMAC_DMAOMR       (DWMAC_DMA_OFFSET + 0x0018)
 #define DWMAC_DMAIER       (DWMAC_DMA_OFFSET + 0x001C)
+#define DWMAC_DMAMFBOCR    (DWMAC_DMA_OFFSET + 0x0020)
 #define DWMAC_HWFR         (DWMAC_DMA_OFFSET + 0x0058)
 
 /* MAC control bits */
@@ -1540,6 +1555,12 @@ extern const struct ethernet_api dwmac_api;
 #define DWMAC_DMASR_RBUS   BIT(7)
 #define DWMAC_DMASR_UNF    BIT(5)
 #define DWMAC_DMASR_AIS    BIT(15)
+
+/* DMA missed frame and buffer overflow counter (clears on read) */
+#define DWMAC_DMAMFBOCR_MISSED GENMASK(15, 0)
+#define DWMAC_DMAMFBOCR_MISSED_OVF BIT(16)
+#define DWMAC_DMAMFBOCR_FIFO   GENMASK(27, 17)
+#define DWMAC_DMAMFBOCR_FIFO_OVF BIT(28)
 
 /* DMA operation mode bits */
 #define DWMAC_DMAOMR_SR    BIT(1)
