@@ -70,6 +70,18 @@ int settings_register(struct settings_handler *handler)
 {
 	return settings_register_with_cprio(handler, 0);
 }
+
+int settings_deregister(struct settings_handler *handler)
+{
+	int rc = -ENOENT;
+
+	settings_lock_take();
+	if (sys_slist_find_and_remove(&settings_handlers, &handler->node)) {
+		rc = 0;
+	}
+	settings_lock_release();
+	return rc;
+}
 #endif /* CONFIG_SETTINGS_DYNAMIC_HANDLERS */
 
 int settings_name_steq(const char *name, const char *key, const char **next)

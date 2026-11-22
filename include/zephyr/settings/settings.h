@@ -281,6 +281,16 @@ int settings_register_with_cprio(struct settings_handler *cf, int cprio);
 int settings_register(struct settings_handler *cf);
 
 /**
+ * Remove a handler registered with @ref settings_register or
+ * @ref settings_register_with_cprio, for a handler that goes away (an unloaded extension).
+ *
+ * @param cf Structure passed at registration.
+ *
+ * @return 0 on success, -ENOENT if it was not registered.
+ */
+int settings_deregister(struct settings_handler *cf);
+
+/**
  * Load serialized items from registered persistence sources. Handlers for
  * serialized item subtrees registered earlier will be called for encountered
  * values.
