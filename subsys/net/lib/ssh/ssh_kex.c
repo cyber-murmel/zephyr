@@ -26,7 +26,9 @@ static const struct ssh_string supported_kex_algs[] = {
 	/* SSH_STRING_LITERAL("curve25519-sha256@libssh.org"), */
 };
 static const struct ssh_string supported_server_host_key_algs[] = {
-	/* SSH_STRING_LITERAL("ssh-ed25519"), */
+#ifdef CONFIG_SSH_HOST_KEY_ECDSA_P256
+	[SSH_HOST_KEY_ALG_ECDSA_SHA2_NISTP256] = SSH_STRING_LITERAL("ecdsa-sha2-nistp256"),
+#endif
 #ifdef CONFIG_SSH_HOST_KEY_ALG_RSA_SHA2_256
 	[SSH_HOST_KEY_ALG_RSA_SHA2_256] = SSH_STRING_LITERAL("rsa-sha2-256"),
 #endif
@@ -59,8 +61,40 @@ BUILD_ASSERT(ARRAY_SIZE(supported_mac_algs) > 0);
 BUILD_ASSERT(ARRAY_SIZE(supported_compression_algs) > 0);
 BUILD_ASSERT(ARRAY_SIZE(supported_languages) > 0);
 
+/*
+ * The host key algorithms to offer or to choose from: a server only has the ones that fit its
+ * host key. Returns how many; the algorithm of out[i] is map[i].
+ */
+static int host_key_algs(const struct ssh_transport *transport,
+			 struct ssh_string out[ARRAY_SIZE(supported_server_host_key_algs)],
+			 int map[ARRAY_SIZE(supported_server_host_key_algs)])
+{
+	int n = 0;
+
+	for (int i = 0; i < ARRAY_SIZE(supported_server_host_key_algs); i++) {
+		if (supported_server_host_key_algs[i].len == 0) {
+			continue;
+		}
+
+		if (IS_ENABLED(CONFIG_SSH_SERVER) && transport->server &&
+		    !ssh_host_key_alg_usable(transport->host_key_index, i)) {
+			continue;
+		}
+
+		out[n] = supported_server_host_key_algs[i];
+		map[n] = i;
+		n++;
+	}
+
+	return n;
+}
+
 int ssh_kex_send_kexinit(struct ssh_transport *transport)
 {
+	struct ssh_string host_key_alg_names[ARRAY_SIZE(supported_server_host_key_algs)];
+	int host_key_alg_map[ARRAY_SIZE(supported_server_host_key_algs)];
+	int num_host_key_algs = host_key_algs(transport, host_key_alg_names, host_key_alg_map);
+
 	const bool first_kex_pkt_follows = false;
 	const uint32_t reserved = 0;
 	int ret;
@@ -93,8 +127,7 @@ int ssh_kex_send_kexinit(struct ssh_transport *transport)
 	    !ssh_payload_write_byte(&payload, SSH_MSG_KEXINIT) ||
 	    !ssh_payload_write_csrand(&payload, KEXINIT_COOKIE_SIZE) ||
 	    !ssh_payload_write_name_list(&payload, kex_algs, num_kex_algs) ||
-	    !ssh_payload_write_name_list(&payload, supported_server_host_key_algs,
-					 ARRAY_SIZE(supported_server_host_key_algs)) ||
+	    !ssh_payload_write_name_list(&payload, host_key_alg_names, num_host_key_algs) ||
 	    !ssh_payload_write_name_list(&payload, supported_encryption_algs,
 					 ARRAY_SIZE(supported_encryption_algs)) ||
 	    !ssh_payload_write_name_list(&payload, supported_encryption_algs,
@@ -197,6 +230,9 @@ int ssh_kex_process_kexinit(struct ssh_transport *transport, struct ssh_payload 
 	struct ssh_string name;
 	bool first_kex_pkt_follows;
 	struct ssh_string **remote_kexinit;
+	struct ssh_string host_key_alg_names[ARRAY_SIZE(supported_server_host_key_algs)];
+	int host_key_alg_map[ARRAY_SIZE(supported_server_host_key_algs)];
+	int num_host_key_algs = host_key_algs(transport, host_key_alg_names, host_key_alg_map);
 
 	NET_DBG("KEXINIT");
 
@@ -255,15 +291,14 @@ int ssh_kex_process_kexinit(struct ssh_transport *transport, struct ssh_payload 
 
 	NET_DBG("Remote %s algs: %.*s", "host key", name_list.size, name_list.data);
 
-	ret = kex_name_list_find_first(transport->server, supported_server_host_key_algs,
-				       ARRAY_SIZE(supported_server_host_key_algs),
+	ret = kex_name_list_find_first(transport->server, host_key_alg_names, num_host_key_algs,
 				       &name_list, &name);
 	if (ret < 0) {
 		NET_DBG("No suitable %s alg", "host key");
 		return ret;
 	}
 
-	transport->algs.server_host_key = ret;
+	transport->algs.server_host_key = host_key_alg_map[ret];
 
 	NET_DBG("Using %s alg %.*s", "host key", name.len, name.data);
 

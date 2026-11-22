@@ -34,6 +34,13 @@ enum ssh_host_key_alg {
 #ifdef CONFIG_SSH_HOST_KEY_ALG_RSA_SHA2_512
 	SSH_HOST_KEY_ALG_RSA_SHA2_512,
 #endif
+#ifdef CONFIG_SSH_HOST_KEY_ECDSA_P256
+	SSH_HOST_KEY_ALG_ECDSA_SHA2_NISTP256,
+#endif
+	/* Not a host key algorithm: only to verify the signatures of users. Keep it last. */
+#ifdef CONFIG_SSH_USER_KEY_ED25519
+	SSH_HOST_KEY_ALG_ED25519,
+#endif
 };
 
 enum ssh_encryption_alg {
@@ -54,6 +61,12 @@ enum ssh_server_sig_algs {
 #endif
 #ifdef CONFIG_SSH_HOST_KEY_ALG_RSA_SHA2_256
 	SSH_SERVER_SIG_ALG_RSA_SHA2_256,
+#endif
+#ifdef CONFIG_SSH_HOST_KEY_ECDSA_P256
+	SSH_SERVER_SIG_ALG_ECDSA_SHA2_NISTP256,
+#endif
+#ifdef CONFIG_SSH_USER_KEY_ED25519
+	SSH_SERVER_SIG_ALG_ED25519,
 #endif
 };
 

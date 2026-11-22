@@ -63,6 +63,12 @@ static const struct ssh_string supported_server_sig_algs[] = {
 #ifdef CONFIG_SSH_HOST_KEY_ALG_RSA_SHA2_512
 	[SSH_SERVER_SIG_ALG_RSA_SHA2_512] = SSH_STRING_LITERAL("rsa-sha2-512"),
 #endif
+#ifdef CONFIG_SSH_HOST_KEY_ECDSA_P256
+	[SSH_SERVER_SIG_ALG_ECDSA_SHA2_NISTP256] = SSH_STRING_LITERAL("ecdsa-sha2-nistp256"),
+#endif
+#ifdef CONFIG_SSH_USER_KEY_ED25519
+	[SSH_SERVER_SIG_ALG_ED25519] = SSH_STRING_LITERAL("ssh-ed25519"),
+#endif
 };
 BUILD_ASSERT(ARRAY_SIZE(supported_server_sig_algs) > 0);
 

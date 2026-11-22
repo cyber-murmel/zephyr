@@ -124,6 +124,27 @@ config SSH_HOST_KEY_RSA
 	bool "RSA host key support"
 	default y
 
+config SSH_HOST_KEY_ECDSA_P256
+	bool "ECDSA P-256 keys (ecdsa-sha2-nistp256)"
+	default y
+	imply PSA_WANT_ALG_ECDSA
+	imply PSA_WANT_ECC_SECP_R1_256
+	imply PSA_WANT_KEY_TYPE_ECC_KEY_PAIR_GENERATE
+	imply PSA_WANT_KEY_TYPE_ECC_KEY_PAIR_IMPORT
+	imply PSA_WANT_KEY_TYPE_ECC_KEY_PAIR_EXPORT
+	imply PSA_WANT_KEY_TYPE_ECC_PUBLIC_KEY
+	help
+	  ECDSA keys on the NIST P-256 curve, for the host key of a server (much
+	  faster to make than an RSA key) and for the keys of users.
+
+config SSH_USER_KEY_ED25519
+	bool "Ed25519 user keys (ssh-ed25519) [needs ssh_ed25519_verify()]"
+	help
+	  Let the server authenticate users with ssh-ed25519 keys. The library
+	  has no Ed25519 implementation: the application provides
+	  ssh_ed25519_verify() (see zephyr/net/ssh/keygen.h). Ed25519 can not be
+	  used for host keys.
+
 config SSH_HOST_KEY_ALG_RSA_SHA2_256
 	bool "rsa-sha2-256 host key algorithm"
 	default y

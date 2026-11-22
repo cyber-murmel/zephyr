@@ -13,6 +13,16 @@
 #include <zephyr/kernel.h>
 #include <zephyr/net/ssh/keygen.h>
 
+#define ED25519_KEY_LEN          32
+#define ED25519_SIGNATURE_LEN    64
+#define ECDSA_P256_SCALAR_LEN    32
+#define ECDSA_P256_PRIVATE_LEN   ECDSA_P256_SCALAR_LEN
+/* Uncompressed point: 0x04, X, Y */
+#define ECDSA_P256_POINT_LEN     (1 + 2 * ECDSA_P256_SCALAR_LEN)
+
+/* Whether the host key algorithm can be used with the key in a slot (it has to be of the algorithm's type) */
+bool ssh_host_key_alg_usable(int host_key_index, enum ssh_host_key_alg alg);
+
 int ssh_host_key_write_pub_key(struct ssh_payload *payload, int host_key_index);
 int ssh_host_key_write_signature(struct ssh_payload *payload, int host_key_index,
 				 enum ssh_host_key_alg host_key_alg,

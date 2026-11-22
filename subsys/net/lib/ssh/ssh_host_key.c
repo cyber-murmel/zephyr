@@ -49,11 +49,16 @@ struct ssh_host_key {
 	psa_key_id_t key_id;
 	size_t key_bits;
 	bool in_use;
+#ifdef CONFIG_SSH_USER_KEY_ED25519
+	/* Ed25519 keys are not PSA keys: the application verifies with the raw key */
+	uint8_t ed25519[ED25519_KEY_LEN];
+#endif
 };
 
 struct host_key_alg_info {
 	struct ssh_string signature_type_string;
 	psa_algorithm_t hash_alg;
+	enum ssh_host_key_type key_type;
 };
 
 static struct ssh_host_key ssh_host_key[CONFIG_SSH_MAX_HOST_KEYS];
@@ -62,13 +67,28 @@ static const struct host_key_alg_info host_key_alg_info[] = {
 #ifdef CONFIG_SSH_HOST_KEY_ALG_RSA_SHA2_256
 	[SSH_HOST_KEY_ALG_RSA_SHA2_256] = {
 		.signature_type_string = SSH_STRING_LITERAL("rsa-sha2-256"),
-		.hash_alg = PSA_ALG_SHA_256
+		.hash_alg = PSA_ALG_SHA_256,
+		.key_type = SSH_HOST_KEY_TYPE_RSA,
 	},
 #endif
 #ifdef CONFIG_SSH_HOST_KEY_ALG_RSA_SHA2_512
 	[SSH_HOST_KEY_ALG_RSA_SHA2_512] = {
 		.signature_type_string = SSH_STRING_LITERAL("rsa-sha2-512"),
-		.hash_alg = PSA_ALG_SHA_512
+		.hash_alg = PSA_ALG_SHA_512,
+		.key_type = SSH_HOST_KEY_TYPE_RSA,
+	},
+#endif
+#ifdef CONFIG_SSH_HOST_KEY_ECDSA_P256
+	[SSH_HOST_KEY_ALG_ECDSA_SHA2_NISTP256] = {
+		.signature_type_string = SSH_STRING_LITERAL("ecdsa-sha2-nistp256"),
+		.hash_alg = PSA_ALG_SHA_256,
+		.key_type = SSH_HOST_KEY_TYPE_ECDSA_P256,
+	},
+#endif
+#ifdef CONFIG_SSH_USER_KEY_ED25519
+	[SSH_HOST_KEY_ALG_ED25519] = {
+		.signature_type_string = SSH_STRING_LITERAL("ssh-ed25519"),
+		.key_type = SSH_HOST_KEY_TYPE_ED25519,
 	},
 #endif
 };
@@ -77,29 +97,37 @@ static const struct host_key_alg_info host_key_alg_info[] = {
 
 static const struct host_key_alg_info *get_host_key_alg_info(enum ssh_host_key_alg alg)
 {
-	switch (alg) {
-#ifdef CONFIG_SSH_HOST_KEY_ALG_RSA_SHA2_256
-	case SSH_HOST_KEY_ALG_RSA_SHA2_256:
-#endif
-#ifdef CONFIG_SSH_HOST_KEY_ALG_RSA_SHA2_512
-	case SSH_HOST_KEY_ALG_RSA_SHA2_512:
-#endif
-		return &host_key_alg_info[alg];
-	default:
+	if ((int)alg < 0 || alg >= ARRAY_SIZE(host_key_alg_info) ||
+	    host_key_alg_info[alg].signature_type_string.len == 0) {
 		return NULL;
 	}
+
+	return &host_key_alg_info[alg];
 }
 
 static int signature_type_str_to_id(const struct ssh_string *signature_type)
 {
 	for (int i = 0; i < ARRAY_SIZE(host_key_alg_info); i++) {
-		if (ssh_strings_equal(&host_key_alg_info[i].signature_type_string,
+		if (host_key_alg_info[i].signature_type_string.len != 0 &&
+		    ssh_strings_equal(&host_key_alg_info[i].signature_type_string,
 				      signature_type)) {
 			return i;
 		}
 	}
 
 	return -ENOTSUP;
+}
+
+bool ssh_host_key_alg_usable(int host_key_index, enum ssh_host_key_alg alg)
+{
+	const struct host_key_alg_info *alg_info = get_host_key_alg_info(alg);
+
+	if (alg_info == NULL || host_key_index < 0 ||
+	    host_key_index >= ARRAY_SIZE(ssh_host_key) || !ssh_host_key[host_key_index].in_use) {
+		return false;
+	}
+
+	return ssh_host_key[host_key_index].key_type == alg_info->key_type;
 }
 
 /* Minimal ASN.1 DER helpers for RSA public key N/E extraction and construction */
@@ -297,8 +325,7 @@ int ssh_keygen(int key_index, enum ssh_host_key_type key_type, size_t key_size_b
 		return ret;
 	}
 
-	if (key_index < 0 || key_index >= ARRAY_SIZE(ssh_host_key) ||
-	    key_size_bits < 1024 || key_size_bits > SSH_RSA_MAX_KEY_BITS) {
+	if (key_index < 0 || key_index >= ARRAY_SIZE(ssh_host_key)) {
 		return -EINVAL;
 	}
 
@@ -310,22 +337,37 @@ int ssh_keygen(int key_index, enum ssh_host_key_type key_type, size_t key_size_b
 	switch (key_type) {
 #ifdef CONFIG_SSH_HOST_KEY_RSA
 	case SSH_HOST_KEY_TYPE_RSA:
+		if (key_size_bits < 1024 || key_size_bits > SSH_RSA_MAX_KEY_BITS) {
+			return -EINVAL;
+		}
+
+		psa_set_key_type(&attr, PSA_KEY_TYPE_RSA_KEY_PAIR);
+		psa_set_key_bits(&attr, key_size_bits);
+		psa_set_key_algorithm(&attr, PSA_ALG_RSA_PKCS1V15_SIGN(PSA_ALG_ANY_HASH));
+		break;
+#endif
+#ifdef CONFIG_SSH_HOST_KEY_ECDSA_P256
+	case SSH_HOST_KEY_TYPE_ECDSA_P256:
+		if (key_size_bits != 256) {
+			return -EINVAL;
+		}
+
+		psa_set_key_type(&attr, PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_SECP_R1));
+		psa_set_key_bits(&attr, key_size_bits);
+		psa_set_key_algorithm(&attr, PSA_ALG_ECDSA(PSA_ALG_SHA_256));
 		break;
 #endif
 	default:
 		return -ENOTSUP;
 	}
 
-	psa_set_key_type(&attr, PSA_KEY_TYPE_RSA_KEY_PAIR);
-	psa_set_key_bits(&attr, key_size_bits);
-	psa_set_key_algorithm(&attr, PSA_ALG_RSA_PKCS1V15_SIGN(PSA_ALG_ANY_HASH));
 	psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_SIGN_HASH | PSA_KEY_USAGE_VERIFY_HASH |
 				PSA_KEY_USAGE_EXPORT);
 
 	status = psa_generate_key(&attr, &host_key->key_id);
 	psa_reset_key_attributes(&attr);
 	if (status != PSA_SUCCESS) {
-		NET_ERR("RSA host key gen failed: %d", status);
+		NET_ERR("Host key gen failed: %d", status);
 		return -EIO;
 	}
 
@@ -338,7 +380,9 @@ int ssh_keygen(int key_index, enum ssh_host_key_type key_type, size_t key_size_b
 
 static void free_host_key(struct ssh_host_key *host_key)
 {
-	psa_destroy_key(host_key->key_id);
+	if (host_key->key_type != SSH_HOST_KEY_TYPE_ED25519 && host_key->key_id != PSA_KEY_ID_NULL) {
+		psa_destroy_key(host_key->key_id);
+	}
 	host_key->key_id = PSA_KEY_ID_NULL;
 }
 
@@ -361,6 +405,34 @@ int ssh_keygen_free(int key_index)
 	return 0;
 }
 
+static int export_raw(struct ssh_host_key *host_key, bool private_key, void *buf, size_t buf_len)
+{
+	psa_status_t status;
+	size_t len;
+
+	switch (host_key->key_type) {
+#ifdef CONFIG_SSH_USER_KEY_ED25519
+	case SSH_HOST_KEY_TYPE_ED25519:
+		if (private_key || buf_len < ED25519_KEY_LEN) {
+			return -EINVAL;
+		}
+		memcpy(buf, host_key->ed25519, ED25519_KEY_LEN);
+		return ED25519_KEY_LEN;
+#endif
+#ifdef CONFIG_SSH_HOST_KEY_ECDSA_P256
+	case SSH_HOST_KEY_TYPE_ECDSA_P256:
+		if (private_key) {
+			status = psa_export_key(host_key->key_id, buf, buf_len, &len);
+		} else {
+			status = psa_export_public_key(host_key->key_id, buf, buf_len, &len);
+		}
+		return status == PSA_SUCCESS ? (int)len : -EIO;
+#endif
+	default:
+		return -ENOTSUP;
+	}
+}
+
 int ssh_keygen_export(int key_index, bool private_key, enum ssh_host_key_format fmt,
 		      void *buf, size_t buf_len)
 {
@@ -374,6 +446,14 @@ int ssh_keygen_export(int key_index, bool private_key, enum ssh_host_key_format 
 	host_key = &ssh_host_key[key_index];
 	if (!host_key->in_use) {
 		return -EINVAL;
+	}
+
+	if (fmt == SSH_HOST_KEY_FORMAT_RAW) {
+		return export_raw(host_key, private_key, buf, buf_len);
+	}
+
+	if (host_key->key_type != SSH_HOST_KEY_TYPE_RSA) {
+		return -ENOTSUP;
 	}
 
 	if (fmt == SSH_HOST_KEY_FORMAT_DER) {
@@ -442,6 +522,51 @@ int ssh_keygen_export(int key_index, bool private_key, enum ssh_host_key_format 
 	return ret;
 }
 
+static int import_raw(struct ssh_host_key *host_key, bool private_key, const void *buf,
+		      size_t buf_len)
+{
+#ifdef CONFIG_SSH_HOST_KEY_ECDSA_P256
+	if ((private_key && buf_len == ECDSA_P256_PRIVATE_LEN) ||
+	    (!private_key && buf_len == ECDSA_P256_POINT_LEN &&
+	     ((const uint8_t *)buf)[0] == 0x04)) {
+		psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+		psa_status_t status;
+
+		psa_set_key_type(&attr, private_key
+					? PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_SECP_R1)
+					: PSA_KEY_TYPE_ECC_PUBLIC_KEY(PSA_ECC_FAMILY_SECP_R1));
+		psa_set_key_algorithm(&attr, PSA_ALG_ECDSA(PSA_ALG_SHA_256));
+		psa_set_key_usage_flags(&attr, private_key ? (PSA_KEY_USAGE_SIGN_HASH |
+							      PSA_KEY_USAGE_VERIFY_HASH |
+							      PSA_KEY_USAGE_EXPORT)
+							   : (PSA_KEY_USAGE_VERIFY_HASH |
+							      PSA_KEY_USAGE_EXPORT));
+		status = psa_import_key(&attr, buf, buf_len, &host_key->key_id);
+		psa_reset_key_attributes(&attr);
+		if (status != PSA_SUCCESS) {
+			NET_ERR("Failed to import ECDSA key: %d", status);
+			return -EIO;
+		}
+
+		host_key->key_bits = 256;
+		host_key->key_type = SSH_HOST_KEY_TYPE_ECDSA_P256;
+		host_key->in_use = true;
+		return 0;
+	}
+#endif
+#ifdef CONFIG_SSH_USER_KEY_ED25519
+	if (!private_key && buf_len == ED25519_KEY_LEN) {
+		memcpy(host_key->ed25519, buf, ED25519_KEY_LEN);
+		host_key->key_bits = 256;
+		host_key->key_type = SSH_HOST_KEY_TYPE_ED25519;
+		host_key->key_id = PSA_KEY_ID_NULL;
+		host_key->in_use = true;
+		return 0;
+	}
+#endif
+	return -EINVAL;
+}
+
 int ssh_keygen_import(int key_index, bool private_key, enum ssh_host_key_format fmt,
 		      const void *buf, size_t buf_len)
 {
@@ -470,6 +595,10 @@ int ssh_keygen_import(int key_index, bool private_key, enum ssh_host_key_format 
 	host_key = &ssh_host_key[key_index];
 	if (host_key->in_use) {
 		return -EALREADY;
+	}
+
+	if (fmt == SSH_HOST_KEY_FORMAT_RAW) {
+		return import_raw(host_key, private_key, buf, buf_len);
 	}
 
 	/* Parse with mbedtls to normalize to PKCS#1 DER, then import to PSA */
@@ -545,14 +674,16 @@ int ssh_keygen_import(int key_index, bool private_key, enum ssh_host_key_format 
 	return 0;
 }
 
+static const struct ssh_string rsa_key_name __maybe_unused = SSH_STRING_LITERAL("ssh-rsa");
+static const struct ssh_string ecdsa_key_name __maybe_unused = SSH_STRING_LITERAL("ecdsa-sha2-nistp256");
+static const struct ssh_string ecdsa_curve_name __maybe_unused = SSH_STRING_LITERAL("nistp256");
+static const struct ssh_string ed25519_key_name __maybe_unused = SSH_STRING_LITERAL("ssh-ed25519");
+
+/* Write the public key blob of a key, with its length in front */
 int ssh_host_key_write_pub_key(struct ssh_payload *payload, int host_key_index)
 {
-	static const struct ssh_string type_string = SSH_STRING_LITERAL("ssh-rsa");
-	uint8_t der_buf[PSA_EXPORT_PUBLIC_KEY_MAX_SIZE];
 	struct ssh_host_key *host_key;
 	uint32_t start_offset;
-	const uint8_t *N, *E;
-	size_t N_len, E_len;
 	psa_status_t status;
 	size_t der_len;
 
@@ -566,45 +697,72 @@ int ssh_host_key_write_pub_key(struct ssh_payload *payload, int host_key_index)
 		return -EINVAL;
 	}
 
-	switch (host_key->key_type) {
-#ifdef CONFIG_SSH_HOST_KEY_RSA
-	case SSH_HOST_KEY_TYPE_RSA:
-#endif
-		break;
-	default:
-		return -ENOTSUP;
-	}
-
-	/* Export public key as DER, then parse N and E */
-
-	status = psa_export_public_key(host_key->key_id, der_buf, sizeof(der_buf), &der_len);
-	if (status != PSA_SUCCESS) {
-		NET_ERR("Failed to export pubkey: %d", status);
-		return -EIO;
-	}
-
-	if (der_parse_rsa_pubkey(der_buf, der_len, &N, &N_len, &E, &E_len) != 0) {
-		NET_ERR("Failed to parse pubkey DER");
-		return -EIO;
-	}
-
 	/* Skip the length field, write it at the end once it is known */
 	start_offset = payload->len;
 
-	if (!ssh_payload_skip_bytes(payload, 4)) {
-		return -ENOBUFS;
-	}
+	switch (host_key->key_type) {
+#ifdef CONFIG_SSH_HOST_KEY_RSA
+	case SSH_HOST_KEY_TYPE_RSA: {
+		uint8_t der_buf[PSA_EXPORT_PUBLIC_KEY_MAX_SIZE];
+		const uint8_t *N, *E;
+		size_t N_len, E_len;
 
-	if (!ssh_payload_write_string(payload, &type_string)) {
-		return -ENOBUFS;
-	}
+		/* Export public key as DER, then parse N and E */
+		status = psa_export_public_key(host_key->key_id, der_buf, sizeof(der_buf),
+					       &der_len);
+		if (status != PSA_SUCCESS) {
+			NET_ERR("Failed to export pubkey: %d", status);
+			return -EIO;
+		}
 
-	if (!ssh_payload_write_mpint(payload, E, E_len, false)) {
-		return -ENOBUFS;
-	}
+		if (der_parse_rsa_pubkey(der_buf, der_len, &N, &N_len, &E, &E_len) != 0) {
+			NET_ERR("Failed to parse pubkey DER");
+			return -EIO;
+		}
 
-	if (!ssh_payload_write_mpint(payload, N, N_len, false)) {
-		return -ENOBUFS;
+		if (!ssh_payload_skip_bytes(payload, 4) ||
+		    !ssh_payload_write_string(payload, &rsa_key_name) ||
+		    !ssh_payload_write_mpint(payload, E, E_len, false) ||
+		    !ssh_payload_write_mpint(payload, N, N_len, false)) {
+			return -ENOBUFS;
+		}
+		break;
+	}
+#endif
+#ifdef CONFIG_SSH_HOST_KEY_ECDSA_P256
+	case SSH_HOST_KEY_TYPE_ECDSA_P256: {
+		uint8_t point[ECDSA_P256_POINT_LEN];
+		struct ssh_string point_str = {.len = sizeof(point), .data = point};
+
+		status = psa_export_public_key(host_key->key_id, point, sizeof(point), &der_len);
+		if (status != PSA_SUCCESS || der_len != sizeof(point)) {
+			NET_ERR("Failed to export pubkey: %d", status);
+			return -EIO;
+		}
+
+		if (!ssh_payload_skip_bytes(payload, 4) ||
+		    !ssh_payload_write_string(payload, &ecdsa_key_name) ||
+		    !ssh_payload_write_string(payload, &ecdsa_curve_name) ||
+		    !ssh_payload_write_string(payload, &point_str)) {
+			return -ENOBUFS;
+		}
+		break;
+	}
+#endif
+#ifdef CONFIG_SSH_USER_KEY_ED25519
+	case SSH_HOST_KEY_TYPE_ED25519: {
+		struct ssh_string key_str = {.len = ED25519_KEY_LEN, .data = host_key->ed25519};
+
+		if (!ssh_payload_skip_bytes(payload, 4) ||
+		    !ssh_payload_write_string(payload, &ed25519_key_name) ||
+		    !ssh_payload_write_string(payload, &key_str)) {
+			return -ENOBUFS;
+		}
+		break;
+	}
+#endif
+	default:
+		return -ENOTSUP;
 	}
 
 	if (payload->data != NULL) {
@@ -630,6 +788,7 @@ int ssh_host_key_write_signature(struct ssh_payload *payload, int host_key_index
 	size_t hash_len;
 	size_t sig_len;
 	uint32_t string_len;
+	psa_algorithm_t sign_alg;
 	psa_status_t status;
 
 	if (host_key_index < 0 || host_key_index >= ARRAY_SIZE(ssh_host_key)) {
@@ -644,6 +803,18 @@ int ssh_host_key_write_signature(struct ssh_payload *payload, int host_key_index
 	alg_info = get_host_key_alg_info(host_key_alg);
 	if (alg_info == NULL) {
 		return -ENOTSUP;
+	}
+
+	if (alg_info->key_type != host_key->key_type ||
+	    host_key->key_type == SSH_HOST_KEY_TYPE_ED25519) {
+		/* The algorithm does not belong to the key; Ed25519 keys cannot sign */
+		return -EINVAL;
+	}
+
+	if (host_key->key_type == SSH_HOST_KEY_TYPE_ECDSA_P256) {
+		sign_alg = PSA_ALG_ECDSA(alg_info->hash_alg);
+	} else {
+		sign_alg = PSA_ALG_RSA_PKCS1V15_SIGN(alg_info->hash_alg);
 	}
 
 	/* Hash the data using PSA */
@@ -663,10 +834,8 @@ int ssh_host_key_write_signature(struct ssh_payload *payload, int host_key_index
 		return -ENOBUFS;
 	}
 
-	status = psa_sign_hash(host_key->key_id,
-			       PSA_ALG_RSA_PKCS1V15_SIGN(alg_info->hash_alg),
-			       hash, hash_len, signature_buff, sizeof(signature_buff),
-			       &sig_len);
+	status = psa_sign_hash(host_key->key_id, sign_alg, hash, hash_len,
+			       signature_buff, sizeof(signature_buff), &sig_len);
 	if (status != PSA_SUCCESS) {
 		if (status == PSA_ERROR_NOT_PERMITTED) {
 			NET_ERR("Host key cannot sign (is it a public key? "
@@ -677,13 +846,29 @@ int ssh_host_key_write_signature(struct ssh_payload *payload, int host_key_index
 		return -EIO;
 	}
 
-	signature = (struct ssh_string){
-		.len = sig_len,
-		.data = signature_buff
-	};
+	if (host_key->key_type == SSH_HOST_KEY_TYPE_ECDSA_P256) {
+		/* PSA gives r and s as two 32 byte numbers; SSH wants a string of two mpints */
+		uint32_t blob_start = payload->len;
 
-	if (!ssh_payload_write_string(payload, &signature)) {
-		return -ENOBUFS;
+		if (sig_len != 2 * ECDSA_P256_SCALAR_LEN || !ssh_payload_skip_bytes(payload, 4) ||
+		    !ssh_payload_write_mpint(payload, signature_buff, ECDSA_P256_SCALAR_LEN,
+					     false) ||
+		    !ssh_payload_write_mpint(payload, &signature_buff[ECDSA_P256_SCALAR_LEN],
+					     ECDSA_P256_SCALAR_LEN, false)) {
+			return -ENOBUFS;
+		}
+
+		sys_put_be32(payload->len - blob_start - sizeof(uint32_t),
+			     &payload->data[blob_start]);
+	} else {
+		signature = (struct ssh_string){
+			.len = sig_len,
+			.data = signature_buff
+		};
+
+		if (!ssh_payload_write_string(payload, &signature)) {
+			return -ENOBUFS;
+		}
 	}
 
 	string_len = payload->len - signature_start_offset - sizeof(uint32_t);
@@ -692,34 +877,17 @@ int ssh_host_key_write_signature(struct ssh_payload *payload, int host_key_index
 	return 0;
 }
 
-static int import_pubkey_blob(struct ssh_host_key *host_key,
-			      const struct ssh_string *pubkey_blob)
+static int import_rsa_blob(struct ssh_host_key *host_key, struct ssh_payload *blob)
 {
-	static const struct ssh_string supported_host_key_type = SSH_STRING_LITERAL("ssh-rsa");
 	psa_key_attributes_t imported_attr = PSA_KEY_ATTRIBUTES_INIT;
 	psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
-	struct ssh_string host_key_type, host_key_E, host_key_N;
+	struct ssh_string host_key_E, host_key_N;
 	uint8_t der_buf[PSA_EXPORT_PUBLIC_KEY_MAX_SIZE];
 	size_t der_len;
 	psa_status_t status;
-	struct ssh_payload host_key_payload = {
-		.size = pubkey_blob->len,
-		.data = (void *)pubkey_blob->data
-	};
 
-	if (!ssh_payload_read_string(&host_key_payload, &host_key_type)) {
-		NET_ERR("Length error");
-		return -1;
-	}
-
-	if (!ssh_strings_equal(&host_key_type, &supported_host_key_type)) {
-		NET_WARN("Unsupported host key type");
-		return -1;
-	}
-
-	if (!ssh_payload_read_string(&host_key_payload, &host_key_E) ||
-	    !ssh_payload_read_string(&host_key_payload, &host_key_N) ||
-	    !ssh_payload_read_complete(&host_key_payload)) {
+	if (!ssh_payload_read_string(blob, &host_key_E) ||
+	    !ssh_payload_read_string(blob, &host_key_N) || !ssh_payload_read_complete(blob)) {
 		NET_ERR("Length error");
 		return -1;
 	}
@@ -751,8 +919,129 @@ static int import_pubkey_blob(struct ssh_host_key *host_key,
 		psa_reset_key_attributes(&imported_attr);
 	}
 
+	host_key->key_type = SSH_HOST_KEY_TYPE_RSA;
+
 	return 0;
 }
+
+#ifdef CONFIG_SSH_HOST_KEY_ECDSA_P256
+static int import_ecdsa_blob(struct ssh_host_key *host_key, struct ssh_payload *blob)
+{
+	psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+	struct ssh_string curve, point;
+	psa_status_t status;
+
+	if (!ssh_payload_read_string(blob, &curve) || !ssh_payload_read_string(blob, &point) ||
+	    !ssh_payload_read_complete(blob)) {
+		NET_ERR("Length error");
+		return -1;
+	}
+
+	if (!ssh_strings_equal(&curve, &ecdsa_curve_name) || point.len != ECDSA_P256_POINT_LEN ||
+	    point.data[0] != 0x04) {
+		NET_WARN("Unsupported ECDSA key");
+		return -1;
+	}
+
+	psa_set_key_type(&attr, PSA_KEY_TYPE_ECC_PUBLIC_KEY(PSA_ECC_FAMILY_SECP_R1));
+	psa_set_key_algorithm(&attr, PSA_ALG_ECDSA(PSA_ALG_SHA_256));
+	psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_VERIFY_HASH);
+
+	status = psa_import_key(&attr, point.data, point.len, &host_key->key_id);
+	psa_reset_key_attributes(&attr);
+	if (status != PSA_SUCCESS) {
+		NET_ERR("Failed to import ECDSA pub key: %d", status);
+		return -EIO;
+	}
+
+	host_key->key_bits = 256;
+	host_key->key_type = SSH_HOST_KEY_TYPE_ECDSA_P256;
+
+	return 0;
+}
+#endif
+
+static int import_pubkey_blob(struct ssh_host_key *host_key,
+			      const struct ssh_string *pubkey_blob)
+{
+	struct ssh_string host_key_type;
+	struct ssh_payload host_key_payload = {
+		.size = pubkey_blob->len,
+		.data = (void *)pubkey_blob->data
+	};
+
+	if (!ssh_payload_read_string(&host_key_payload, &host_key_type)) {
+		NET_ERR("Length error");
+		return -1;
+	}
+
+	if (IS_ENABLED(CONFIG_SSH_HOST_KEY_RSA) && ssh_strings_equal(&host_key_type, &rsa_key_name)) {
+		return import_rsa_blob(host_key, &host_key_payload);
+	}
+
+#ifdef CONFIG_SSH_HOST_KEY_ECDSA_P256
+	if (ssh_strings_equal(&host_key_type, &ecdsa_key_name)) {
+		return import_ecdsa_blob(host_key, &host_key_payload);
+	}
+#endif
+
+#ifdef CONFIG_SSH_USER_KEY_ED25519
+	if (ssh_strings_equal(&host_key_type, &ed25519_key_name)) {
+		struct ssh_string key;
+
+		if (!ssh_payload_read_string(&host_key_payload, &key) ||
+		    !ssh_payload_read_complete(&host_key_payload) || key.len != ED25519_KEY_LEN) {
+			NET_ERR("Length error");
+			return -1;
+		}
+
+		memcpy(host_key->ed25519, key.data, ED25519_KEY_LEN);
+		host_key->key_bits = 256;
+		host_key->key_type = SSH_HOST_KEY_TYPE_ED25519;
+		return 0;
+	}
+#endif
+
+	NET_WARN("Unsupported host key type");
+	return -1;
+}
+
+#ifdef CONFIG_SSH_HOST_KEY_ECDSA_P256
+/* The signature of an ECDSA key is a string of two mpints: r and s. PSA wants them as 2 * 32 bytes. */
+static int ecdsa_signature_to_raw(const struct ssh_string *signature, uint8_t raw[2 * ECDSA_P256_SCALAR_LEN])
+{
+	struct ssh_payload payload = {
+		.size = signature->len,
+		.data = (void *)signature->data
+	};
+	const uint8_t *number[2];
+	uint32_t len[2];
+
+	if (!ssh_payload_read_mpint(&payload, &number[0], &len[0]) ||
+	    !ssh_payload_read_mpint(&payload, &number[1], &len[1]) ||
+	    !ssh_payload_read_complete(&payload)) {
+		return -1;
+	}
+
+	memset(raw, 0, 2 * ECDSA_P256_SCALAR_LEN);
+
+	for (int i = 0; i < 2; i++) {
+		/* Leading zeros are there to keep the number positive */
+		while (len[i] > 0 && number[i][0] == 0) {
+			number[i]++;
+			len[i]--;
+		}
+
+		if (len[i] > ECDSA_P256_SCALAR_LEN) {
+			return -1;
+		}
+
+		memcpy(&raw[(i + 1) * ECDSA_P256_SCALAR_LEN - len[i]], number[i], len[i]);
+	}
+
+	return 0;
+}
+#endif
 
 int ssh_host_key_verify_signature(const enum ssh_host_key_alg *host_key_alg,
 				  const struct ssh_string *pubkey_blob,
@@ -769,7 +1058,7 @@ int ssh_host_key_verify_signature(const enum ssh_host_key_alg *host_key_alg,
 	uint8_t hash[PSA_HASH_MAX_SIZE];
 	size_t hash_len;
 	psa_status_t status;
-	struct ssh_host_key host_key;
+	struct ssh_host_key host_key = {.key_id = PSA_KEY_ID_NULL};
 	size_t expected_sig_len;
 	int ret;
 
@@ -800,19 +1089,59 @@ int ssh_host_key_verify_signature(const enum ssh_host_key_alg *host_key_alg,
 		return -1;
 	}
 
-	/* Hash the data using PSA */
-	status = psa_hash_compute(alg_info->hash_alg, data, data_len,
-				  hash, sizeof(hash), &hash_len);
-	if (status != PSA_SUCCESS) {
-		return -EIO;
-	}
-
 	/* Import the host key */
 
 	ret = import_pubkey_blob(&host_key, pubkey_blob);
 	if (ret != 0) {
 		NET_ERR("Failed to import pubkey");
 		return ret;
+	}
+
+	/* The algorithm has to be one of the key's */
+	if (alg_info->key_type != host_key.key_type) {
+		NET_WARN("Signature type does not fit the key");
+		ret = -1;
+		goto exit;
+	}
+
+	if (host_key.key_type == SSH_HOST_KEY_TYPE_ED25519) {
+#ifdef CONFIG_SSH_USER_KEY_ED25519
+		/* Ed25519 signs the data itself, not a hash of it */
+		if (signature_raw.len != ED25519_SIGNATURE_LEN ||
+		    ssh_ed25519_verify(host_key.ed25519, data, data_len, signature_raw.data) != 0) {
+			NET_WARN("Incorrect signature");
+			ret = -1;
+		}
+#endif
+		goto exit;
+	}
+
+	/* Hash the data using PSA */
+	status = psa_hash_compute(alg_info->hash_alg, data, data_len,
+				  hash, sizeof(hash), &hash_len);
+	if (status != PSA_SUCCESS) {
+		ret = -EIO;
+		goto exit;
+	}
+
+	if (host_key.key_type == SSH_HOST_KEY_TYPE_ECDSA_P256) {
+#ifdef CONFIG_SSH_HOST_KEY_ECDSA_P256
+		uint8_t raw[2 * ECDSA_P256_SCALAR_LEN];
+
+		if (ecdsa_signature_to_raw(&signature_raw, raw) != 0) {
+			NET_WARN("Incorrect signature length");
+			ret = -1;
+			goto exit;
+		}
+
+		status = psa_verify_hash(host_key.key_id, PSA_ALG_ECDSA(alg_info->hash_alg), hash,
+					 hash_len, raw, sizeof(raw));
+		if (status != PSA_SUCCESS) {
+			NET_WARN("Incorrect signature");
+			ret = -1;
+		}
+#endif
+		goto exit;
 	}
 
 	/* Verify signature length */
