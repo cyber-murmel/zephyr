@@ -162,8 +162,10 @@
 			reg = <0x20350000 DT_SIZE_K(16)>;
 			interrupts = <SBD_INTR_SOURCE IRQ_DEFAULT_PRIORITY 0>;
 			interrupt-parent = <&intc>;
-			clocks = <&clock ESP32_EMAC_MODULE>;
-			clock-names = "mac";
+			/* PTP reference: PLL_F80M, 80 MHz */
+			clocks = <&clock ESP32_EMAC_MODULE>,
+				 <&clock ESP32_EMAC_PTP_MODULE>;
+			clock-names = "mac", "ptp";
 			/* MDC = CSR clock / 124, at most 2.5 MHz for any CSR clock up to 310 MHz */
 			snps,clk-csr = <5>;
 			/*
@@ -180,6 +182,10 @@
 				status = "disabled";
 				#address-cells = <1>;
 				#size-cells = <0>;
+			};
+
+			ptp_clock: ptp-clock {
+				compatible = "snps,dwmac-ptp-clock";
 			};
 		};
 
