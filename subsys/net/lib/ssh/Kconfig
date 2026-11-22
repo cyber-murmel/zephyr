@@ -61,6 +61,20 @@ config SSH_SERVER_MAX_CLIENTS
 	int "SSH Server max clients (per server)"
 	default 1
 
+config SSH_SERVER_THREAD_PRIORITY
+	int "SSH Server thread priority"
+	default 5
+	help
+	  Priority of the thread that runs each SSH server instance: the key
+	  exchange, the authentication and the packet encryption.
+
+config SSH_SERVER_STACK_SIZE
+	int "SSH Server thread stack size"
+	default 4096
+	help
+	  Stack size of the thread of each SSH server instance. Verifying a user
+	  signature runs on it.
+
 config ZVFS_EVENTFD_ADD_SIZE_SSH_SERVER
 	int "Number of eventfds needed by the SSH server"
 	default SSH_SERVER_MAX_SERVERS

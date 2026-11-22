@@ -96,7 +96,7 @@ int ssh_server_start(struct ssh_server *sshd,
 	k_thread_create(&sshd->thread, sshd->thread_stack,
 			K_KERNEL_STACK_SIZEOF(sshd->thread_stack),
 			ssh_server_thread_entry, sshd, NULL, NULL,
-			5, 0, K_FOREVER);
+			CONFIG_SSH_SERVER_THREAD_PRIORITY, 0, K_FOREVER);
 	k_thread_name_set(&sshd->thread, "ssh_server");
 	k_thread_start(&sshd->thread);
 

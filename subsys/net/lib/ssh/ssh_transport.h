@@ -169,7 +169,7 @@ struct ssh_transport {
 };
 
 #ifdef CONFIG_SSH_SERVER
-#define SSH_SERVER_STACK_SIZE 4096
+#define SSH_SERVER_STACK_SIZE CONFIG_SSH_SERVER_STACK_SIZE
 struct ssh_server {
 	struct net_sockaddr_storage bind_addr;
 	int host_key_index;
