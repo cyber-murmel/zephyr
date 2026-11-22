@@ -131,11 +131,24 @@ int ssh_transport_start(struct ssh_transport *transport, bool server, void *pare
 		.callback = callback,
 		.callback_user_data = user_data,
 		.recv_state = SSH_RECV_STATE_IDENTITY_INIT,
-		/* TODO: Make allowed authentication methods configurable */
 		.auths_allowed_mask = BIT(SSH_AUTH_NONE) |
 				      BIT(SSH_AUTH_PASSWORD) |
 				      BIT(SSH_AUTH_PUBKEY)
 	};
+
+#ifdef CONFIG_SSH_SERVER
+	if (server) {
+		struct ssh_server *sshd = parent;
+
+		/* Only offer what the server was started with */
+		if (sshd->password[0] == '\0') {
+			transport->auths_allowed_mask &= ~BIT(SSH_AUTH_PASSWORD);
+		}
+		if (sshd->authorized_keys_len == 0) {
+			transport->auths_allowed_mask &= ~BIT(SSH_AUTH_PUBKEY);
+		}
+	}
+#endif
 
 	if (addr->sa_family == NET_AF_INET) {
 		memcpy(&transport->addr, addr, sizeof(struct net_sockaddr_in));

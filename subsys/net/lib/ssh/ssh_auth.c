@@ -192,10 +192,13 @@ int ssh_auth_process_msg(struct ssh_transport *transport, uint8_t msg_id,
 			return send_userauth_failure(transport, false);
 
 		case SSH_AUTH_PASSWORD: {
-			/*if ((transport->auths_allowed_mask & BIT(SSH_AUTH_PASSWORD)) != 0) {} */
 			struct ssh_server *sshd;
 			struct ssh_string password;
 			size_t password_len, username_len;
+
+			if ((transport->auths_allowed_mask & BIT(SSH_AUTH_PASSWORD)) == 0) {
+				return send_userauth_failure(transport, false);
+			}
 
 			if (!ssh_payload_read_bool(rx_pkt, NULL) ||
 			    !ssh_payload_read_string(rx_pkt, &password) ||
@@ -226,12 +229,15 @@ int ssh_auth_process_msg(struct ssh_transport *transport, uint8_t msg_id,
 			break;
 		}
 		case SSH_AUTH_PUBKEY: {
-			/*if ((transport->auths_allowed_mask & BIT(SSH_AUTH_PUBKEY)) != 0) {} */
 			bool has_signature;
 			struct ssh_string pub_key_alg, pub_key, signature;
 			struct ssh_server *sshd;
 			size_t username_len;
 			int pub_key_index = -1;
+
+			if ((transport->auths_allowed_mask & BIT(SSH_AUTH_PUBKEY)) == 0) {
+				return send_userauth_failure(transport, false);
+			}
 
 			if (!ssh_payload_read_bool(rx_pkt, &has_signature) ||
 			    !ssh_payload_read_string(rx_pkt, &pub_key_alg) ||
