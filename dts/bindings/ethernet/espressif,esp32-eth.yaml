@@ -26,3 +26,12 @@ properties:
     description: |
       RMII pin configuration, using the RMII_* macros from the SoC
       pinctrl header to select the GPIO for each signal.
+
+  espressif,rgmii-pad-set:
+    type: int
+    default: 0
+    enum: [0, 1]
+    description: |
+      ESP32-S31 RGMII only. Which IOMUX pad set carries the RGMII signals:
+      0 is GPIO8-19 (TX_CLK on GPIO13, RX_CLK on GPIO14), 1 is GPIO36-47.
+      The pads are fixed by the SoC; no pinctrl state is used for them.

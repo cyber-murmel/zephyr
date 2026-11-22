@@ -25,3 +25,10 @@ zephyr_library_sources_ifdef(CONFIG_ETH_XMC_DWC_ETHER_1000 eth_xmc_dwc_ether_100
 # zephyr-keep-sorted-stop
 
 zephyr_library_sources_ifdef(CONFIG_PTP_CLOCK_DWC_MAC eth_dwmac_ptp.c)
+
+# The ESP32-S31 HAL build does not compile the EMAC pad tables (ESP32-P4 does through
+# CONFIG_ESP32P4_EMAC), so the driver brings the one file it needs.
+if(CONFIG_ETH_ESP32_DWC_ETHER_1000 AND CONFIG_SOC_SERIES_ESP32S31)
+  zephyr_library_sources(
+    ${ZEPHYR_HAL_ESPRESSIF_MODULE_DIR}/components/esp_hal_emac/${CONFIG_SOC_SERIES}/emac_periph.c)
+endif()

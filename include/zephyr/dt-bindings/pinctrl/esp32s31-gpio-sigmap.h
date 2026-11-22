@@ -256,6 +256,9 @@
 #define ESP_PARLIO_TX_CLK_IN     187 /**< PARLIO TX clock input */
 #define ESP_PARLIO_TX_CLK_OUT    187 /**< PARLIO TX clock output */
 #define ESP_PARLIO_TX_CS_OUT     107 /**< PARLIO TX chip select output */
+#define ESP_EMAC_MDI_I           107 /**< EMAC MDIO data input */
+#define ESP_EMAC_MDC_O           108 /**< EMAC MDIO clock output */
+#define ESP_EMAC_MDO_O           109 /**< EMAC MDIO data output */
 #define ESP_PARLIO_TX_DATA0_OUT  188 /**< PARLIO TX data 0 output */
 #define ESP_PARLIO_TX_DATA10_OUT 198 /**< PARLIO TX data 10 output */
 #define ESP_PARLIO_TX_DATA11_OUT 199 /**< PARLIO TX data 11 output */

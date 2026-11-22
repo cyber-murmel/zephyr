@@ -50,7 +50,12 @@ static inline void esp32_emac_iomux_output(const emac_iomux_info_t *pin, uint32_
 	if (pin == NULL) {
 		return;
 	}
+#if defined(CONFIG_SOC_SERIES_ESP32S31)
+	/* as gpio_hal_iomux_out(): the peripheral owns the output enable once func is not GPIO */
+	gpio_ll_func_sel(&GPIO, pin->gpio_num, pin->func);
+#else
 	PIN_FUNC_SELECT(GPIO_PIN_MUX_REG[pin->gpio_num], pin->func);
+#endif
 	ARG_UNUSED(sig_idx);
 }
 
@@ -59,11 +64,17 @@ static inline void esp32_emac_iomux_input(const emac_iomux_info_t *pin, uint32_t
 	if (pin == NULL) {
 		return;
 	}
+#if defined(CONFIG_SOC_SERIES_ESP32S31)
+	/* as gpio_hal_iomux_in() */
+	gpio_ll_input_enable(&GPIO, pin->gpio_num);
+	gpio_ll_func_sel(&GPIO, pin->gpio_num, pin->func);
+#else
 	PIN_INPUT_ENABLE(GPIO_PIN_MUX_REG[pin->gpio_num]);
 	PIN_FUNC_SELECT(GPIO_PIN_MUX_REG[pin->gpio_num], pin->func);
+#endif
 #if SOC_EMAC_USE_MULTI_IO_MUX
 	/*
-	 * On P4, tell the peripheral to read input from IOMUX pad
+	 * On P4 and S31, tell the peripheral to read input from IOMUX pad
 	 * (sig_in_sel=0) rather than through GPIO matrix.
 	 */
 	gpio_ll_set_input_signal_from(&GPIO, sig_idx, false);
@@ -148,6 +159,57 @@ static inline int esp32_emac_iomux_init_rmii_pinctrl(const struct pinctrl_dev_co
 
 	return 0;
 }
+
+#if defined(CONFIG_SOC_SERIES_ESP32S31)
+/* GPIO13-19 are CNNT domain pads, which need the GMAC pad control */
+#define ESP_EMAC_CNNT_PAD_FIRST 13
+#define ESP_EMAC_CNNT_PAD_LAST  19
+
+/*
+ * ESP32-S31 RGMII: all pads are IOMUX functions. The HAL lists two pad sets per signal (set 0 =
+ * GPIO8-19, set 1 = GPIO36-47). TX_CLK is an output of the MAC, RX_CLK an input.
+ * Returns 0, or -EINVAL when the set has no pad for a signal.
+ */
+static inline int esp32_emac_iomux_init_rgmii(int set)
+{
+	const emac_rgmii_iomux_info_t *p = &emac_rgmii_iomux_pins;
+	const emac_iomux_info_t *outs[] = {p->clk_tx, p->tx_ctl, p->txd0,
+					   p->txd1,   p->txd2,   p->txd3};
+	const emac_iomux_info_t *ins[] = {p->clk_rx, p->rx_ctl, p->rxd0,
+					  p->rxd1,   p->rxd2,   p->rxd3};
+	const uint32_t out_sig[] = {emac_io_idx.mii_tx_clk_i_idx, emac_io_idx.mii_tx_en_o_idx,
+				    emac_io_idx.mii_txd0_o_idx,   emac_io_idx.mii_txd1_o_idx,
+				    emac_io_idx.mii_txd2_o_idx,   emac_io_idx.mii_txd3_o_idx};
+	const uint32_t in_sig[] = {emac_io_idx.mii_rx_clk_i_idx, emac_io_idx.mii_rx_dv_i_idx,
+				   emac_io_idx.mii_rxd0_i_idx,   emac_io_idx.mii_rxd1_i_idx,
+				   emac_io_idx.mii_rxd2_i_idx,   emac_io_idx.mii_rxd3_i_idx};
+	bool cnnt_pad = false;
+
+	for (int i = 0; i < ARRAY_SIZE(outs); i++) {
+		if (set < 0 || set > 1 || outs[i][set].gpio_num == GPIO_NUM_MAX) {
+			return -EINVAL;
+		}
+		cnnt_pad |= outs[i][set].gpio_num >= ESP_EMAC_CNNT_PAD_FIRST &&
+			    outs[i][set].gpio_num <= ESP_EMAC_CNNT_PAD_LAST;
+		esp32_emac_iomux_output(&outs[i][set], out_sig[i]);
+	}
+	for (int i = 0; i < ARRAY_SIZE(ins); i++) {
+		if (ins[i][set].gpio_num == GPIO_NUM_MAX) {
+			return -EINVAL;
+		}
+		cnnt_pad |= ins[i][set].gpio_num >= ESP_EMAC_CNNT_PAD_FIRST &&
+			    ins[i][set].gpio_num <= ESP_EMAC_CNNT_PAD_LAST;
+		esp32_emac_iomux_input(&ins[i][set], in_sig[i]);
+	}
+
+	if (cnnt_pad) {
+		/* hand the CNNT domain pads to the GMAC pad control */
+		_emac_ll_dedicated_pad_ctrl_enable(NULL, true);
+	}
+
+	return 0;
+}
+#endif /* CONFIG_SOC_SERIES_ESP32S31 */
 
 static inline void esp32_emac_iomux_rmii_clk_output(int gpio_num)
 {

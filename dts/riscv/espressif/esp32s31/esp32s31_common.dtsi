@@ -157,6 +157,32 @@
 			status = "disabled";
 		};
 
+		eth: eth@20350000 {
+			compatible = "espressif,esp32-eth", "snps,dwmac";
+			reg = <0x20350000 DT_SIZE_K(16)>;
+			interrupts = <SBD_INTR_SOURCE IRQ_DEFAULT_PRIORITY 0>;
+			interrupt-parent = <&intc>;
+			clocks = <&clock ESP32_EMAC_MODULE>;
+			clock-names = "mac";
+			/* MDC = CSR clock / 124, at most 2.5 MHz for any CSR clock up to 310 MHz */
+			snps,clk-csr = <5>;
+			/*
+			 * The RX FIFO is 256 bytes on a 64 bit bus, i.e. 32 beats: a burst of 32
+			 * overflows it for frames over 256 bytes. 16 beats keep half the FIFO as
+			 * headroom while a burst still moves 128 bytes (8 gave the same results
+			 * with more bus requests).
+			 */
+			snps,pbl = <16>;
+			status = "disabled";
+
+			mdio: mdio {
+				compatible = "snps,dwmac-mdio";
+				status = "disabled";
+				#address-cells = <1>;
+				#size-cells = <0>;
+			};
+		};
+
 		rmt: rmt@20355000 {
 			compatible = "espressif,esp32-rmt";
 			reg = <0x20355000 0x1000>;

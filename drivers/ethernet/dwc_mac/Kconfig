@@ -33,16 +33,35 @@ config ETH_DWC_ETHER_1000_CORE
 	  also referred to as "dwc_ether_mac10_100_1000_universal".
 	  IP version v3.x is supported.
 
+config ETH_DWC_ETHER_1000_CORE_REPORT_1000M
+	bool
+	help
+	  Let the 1000 core report ETHERNET_LINK_1000BASE when the hardware feature register says
+	  the MAC supports 1000 Mb/s. Selected by the platforms that run gigabit links.
+
 config ETH_ESP32_DWC_ETHER_1000
 	bool "Driver for DWC Ethernet MAC-based ESP32"
 	depends on !ETH_ESP32
-	depends on SOC_SERIES_ESP32 || SOC_SERIES_ESP32P4
+	depends on SOC_SERIES_ESP32 || SOC_SERIES_ESP32P4 || SOC_SERIES_ESP32S31
 	depends on DT_HAS_ESPRESSIF_ESP32_ETH_ENABLED
 	select ETH_DWC_ETHER_1000_CORE
 	select NOCACHE_MEMORY if ARCH_HAS_NOCACHE_MEMORY_SUPPORT
+	select ETH_DWC_ETHER_1000_CORE_REPORT_1000M if SOC_SERIES_ESP32S31
 	default y
 	help
 	  This enables the Synopsys DesignWare MAC driver for ESP32 SoCs.
+
+config ETH_ESP32_DWC_RGMII_REF_MHZ
+	int "ESP32-S31 RGMII reference clock from the APLL in MHz (25, 50, 75, 100 or 125)"
+	depends on ETH_ESP32_DWC_ETHER_1000 && SOC_SERIES_ESP32S31
+	range 25 125
+	default 25
+	help
+	  The APLL output (5.3 to 125 MHz) is divided to the 125/25/2.5 MHz TX clock. Only
+	  multiples of 25 MHz are accepted (checked at build time), as the divider must give each
+	  link speed's clock within 100 ppm. 25 MHz serves 10 and 100 Mb/s; only 125 MHz also
+	  serves 1000 Mb/s. A link at a speed the clock cannot serve is kept without carrier, so
+	  with 25 MHz limit the PHY's default-speeds to 10/100 in the devicetree.
 
 config ETH_XMC_DWC_ETHER_1000
 	bool "Driver for DWC Ethernet MAC-based XMC4XXX"
@@ -211,8 +230,7 @@ rsource "Kconfig.mcast"
 config ETH_DWC_ETHER_TX_HW_CHECKSUM
 	bool "Use TX hardware checksum"
 	select NET_CHECKSUM_OFFLOAD_SUPPORTED if NET_L2_ETHERNET
-	depends on !SOC_SERIES_ESP32
-	depends on !SOC_SERIES_ESP32P4
+	depends on !SOC_SERIES_ESP32 && !SOC_SERIES_ESP32P4 && !SOC_SERIES_ESP32S31
 	default y
 	help
 	  Enable transmit checksum offload to enhance throughput
