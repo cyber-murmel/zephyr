@@ -15,6 +15,7 @@ LOG_MODULE_DECLARE(ssh, CONFIG_SSH_LOG_LEVEL);
 
 #include "ssh_host_key.h"
 
+#ifdef CONFIG_SSH_HOST_KEY_RSA
 /* mbedtls_pk used only for PEM/DER import/export bridge */
 #include <mbedtls/x509.h>
 #include <mbedtls/x509_crt.h>
@@ -27,6 +28,7 @@ LOG_MODULE_DECLARE(ssh, CONFIG_SSH_LOG_LEVEL);
 #define MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS
 #endif
 #include <mbedtls/private/pk_private.h>
+#endif /* CONFIG_SSH_HOST_KEY_RSA */
 
 #define SSH_RSA_MAX_KEY_BITS 4096
 #define SSH_RSA_MAX_KEY_BYTES (SSH_RSA_MAX_KEY_BITS / 8)
@@ -130,6 +132,7 @@ bool ssh_host_key_alg_usable(int host_key_index, enum ssh_host_key_alg alg)
 	return ssh_host_key[host_key_index].key_type == alg_info->key_type;
 }
 
+#ifdef CONFIG_SSH_HOST_KEY_RSA
 /* Minimal ASN.1 DER helpers for RSA public key N/E extraction and construction */
 
 static int der_parse_tag_length(const uint8_t **p, const uint8_t *end,
@@ -313,6 +316,8 @@ static int der_build_rsa_pubkey(const uint8_t *n, size_t n_len,
 	return 0;
 }
 
+#endif /* CONFIG_SSH_HOST_KEY_RSA */
+
 int ssh_keygen(int key_index, enum ssh_host_key_type key_type, size_t key_size_bits)
 {
 	psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
@@ -433,11 +438,13 @@ static int export_raw(struct ssh_host_key *host_key, bool private_key, void *buf
 	}
 }
 
+static int export_rsa(struct ssh_host_key *host_key, bool private_key, enum ssh_host_key_format fmt,
+		      void *buf, size_t buf_len);
+
 int ssh_keygen_export(int key_index, bool private_key, enum ssh_host_key_format fmt,
 		      void *buf, size_t buf_len)
 {
 	struct ssh_host_key *host_key;
-	int ret;
 
 	if (key_index < 0 || key_index >= ARRAY_SIZE(ssh_host_key)) {
 		return -EINVAL;
@@ -455,6 +462,15 @@ int ssh_keygen_export(int key_index, bool private_key, enum ssh_host_key_format 
 	if (host_key->key_type != SSH_HOST_KEY_TYPE_RSA) {
 		return -ENOTSUP;
 	}
+
+	return export_rsa(host_key, private_key, fmt, buf, buf_len);
+}
+
+#ifdef CONFIG_SSH_HOST_KEY_RSA
+static int export_rsa(struct ssh_host_key *host_key, bool private_key, enum ssh_host_key_format fmt,
+		      void *buf, size_t buf_len)
+{
+	int ret;
 
 	if (fmt == SSH_HOST_KEY_FORMAT_DER) {
 		size_t der_len;
@@ -521,6 +537,18 @@ int ssh_keygen_export(int key_index, bool private_key, enum ssh_host_key_format 
 
 	return ret;
 }
+#else
+static int export_rsa(struct ssh_host_key *host_key, bool private_key, enum ssh_host_key_format fmt,
+		      void *buf, size_t buf_len)
+{
+	ARG_UNUSED(host_key);
+	ARG_UNUSED(private_key);
+	ARG_UNUSED(fmt);
+	ARG_UNUSED(buf);
+	ARG_UNUSED(buf_len);
+	return -ENOTSUP;
+}
+#endif
 
 static int import_raw(struct ssh_host_key *host_key, bool private_key, const void *buf,
 		      size_t buf_len)
@@ -567,13 +595,12 @@ static int import_raw(struct ssh_host_key *host_key, bool private_key, const voi
 	return -EINVAL;
 }
 
-int ssh_keygen_import(int key_index, bool private_key, enum ssh_host_key_format fmt,
-		      const void *buf, size_t buf_len)
+#ifdef CONFIG_SSH_HOST_KEY_RSA
+static int import_rsa(struct ssh_host_key *host_key, bool private_key, const void *buf, size_t buf_len)
 {
 	psa_key_attributes_t attr_out = PSA_KEY_ATTRIBUTES_INIT;
 	psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
 	uint8_t der_buf[PSA_EXPORT_KEY_PAIR_MAX_SIZE];
-	struct ssh_host_key *host_key;
 	mbedtls_pk_context pk;
 	psa_status_t status;
 	size_t der_len;
@@ -581,26 +608,6 @@ int ssh_keygen_import(int key_index, bool private_key, enum ssh_host_key_format 
 	int ret;
 
 	/* mbedtls_pk_parse_key handles PEM, PKCS#1, and PKCS#8 formats */
-	ARG_UNUSED(fmt);
-
-	ret = ensure_psa_crypto_init();
-	if (ret != 0) {
-		return ret;
-	}
-
-	if (key_index < 0 || key_index >= ARRAY_SIZE(ssh_host_key)) {
-		return -EINVAL;
-	}
-
-	host_key = &ssh_host_key[key_index];
-	if (host_key->in_use) {
-		return -EALREADY;
-	}
-
-	if (fmt == SSH_HOST_KEY_FORMAT_RAW) {
-		return import_raw(host_key, private_key, buf, buf_len);
-	}
-
 	/* Parse with mbedtls to normalize to PKCS#1 DER, then import to PSA */
 	mbedtls_pk_init(&pk);
 
@@ -672,6 +679,43 @@ int ssh_keygen_import(int key_index, bool private_key, enum ssh_host_key_format 
 	host_key->key_type = SSH_HOST_KEY_TYPE_RSA;
 
 	return 0;
+}
+#else
+static int import_rsa(struct ssh_host_key *host_key, bool private_key, const void *buf, size_t buf_len)
+{
+	ARG_UNUSED(host_key);
+	ARG_UNUSED(private_key);
+	ARG_UNUSED(buf);
+	ARG_UNUSED(buf_len);
+	return -ENOTSUP;
+}
+#endif
+
+int ssh_keygen_import(int key_index, bool private_key, enum ssh_host_key_format fmt,
+		      const void *buf, size_t buf_len)
+{
+	struct ssh_host_key *host_key;
+	int ret;
+
+	ret = ensure_psa_crypto_init();
+	if (ret != 0) {
+		return ret;
+	}
+
+	if (key_index < 0 || key_index >= ARRAY_SIZE(ssh_host_key)) {
+		return -EINVAL;
+	}
+
+	host_key = &ssh_host_key[key_index];
+	if (host_key->in_use) {
+		return -EALREADY;
+	}
+
+	if (fmt == SSH_HOST_KEY_FORMAT_RAW) {
+		return import_raw(host_key, private_key, buf, buf_len);
+	}
+
+	return import_rsa(host_key, private_key, buf, buf_len);
 }
 
 static const struct ssh_string rsa_key_name __maybe_unused = SSH_STRING_LITERAL("ssh-rsa");
@@ -877,6 +921,7 @@ int ssh_host_key_write_signature(struct ssh_payload *payload, int host_key_index
 	return 0;
 }
 
+#ifdef CONFIG_SSH_HOST_KEY_RSA
 static int import_rsa_blob(struct ssh_host_key *host_key, struct ssh_payload *blob)
 {
 	psa_key_attributes_t imported_attr = PSA_KEY_ATTRIBUTES_INIT;
@@ -923,6 +968,8 @@ static int import_rsa_blob(struct ssh_host_key *host_key, struct ssh_payload *bl
 
 	return 0;
 }
+
+#endif /* CONFIG_SSH_HOST_KEY_RSA */
 
 #ifdef CONFIG_SSH_HOST_KEY_ECDSA_P256
 static int import_ecdsa_blob(struct ssh_host_key *host_key, struct ssh_payload *blob)
@@ -975,9 +1022,11 @@ static int import_pubkey_blob(struct ssh_host_key *host_key,
 		return -1;
 	}
 
-	if (IS_ENABLED(CONFIG_SSH_HOST_KEY_RSA) && ssh_strings_equal(&host_key_type, &rsa_key_name)) {
+#ifdef CONFIG_SSH_HOST_KEY_RSA
+	if (ssh_strings_equal(&host_key_type, &rsa_key_name)) {
 		return import_rsa_blob(host_key, &host_key_payload);
 	}
+#endif
 
 #ifdef CONFIG_SSH_HOST_KEY_ECDSA_P256
 	if (ssh_strings_equal(&host_key_type, &ecdsa_key_name)) {

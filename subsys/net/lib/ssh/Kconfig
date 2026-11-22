@@ -32,10 +32,10 @@ config SSH_CRYPTO
 	default y
 	depends on SSH
 	select MBEDTLS if NET_NATIVE
-	imply MBEDTLS_PEM_PARSE_C
-	imply MBEDTLS_PEM_WRITE_C
-	imply MBEDTLS_PK_PARSE_C
-	imply MBEDTLS_PK_WRITE_C
+	imply MBEDTLS_PEM_PARSE_C if SSH_HOST_KEY_RSA
+	imply MBEDTLS_PEM_WRITE_C if SSH_HOST_KEY_RSA
+	imply MBEDTLS_PK_PARSE_C if SSH_HOST_KEY_RSA
+	imply MBEDTLS_PK_WRITE_C if SSH_HOST_KEY_RSA
 	imply PSA_CRYPTO
 	imply PSA_WANT_KEY_TYPE_AES
 	imply PSA_WANT_ALG_CTR
@@ -46,10 +46,10 @@ config SSH_CRYPTO
 	imply PSA_WANT_ECC_MONTGOMERY_255
 	imply PSA_WANT_KEY_TYPE_ECC_KEY_PAIR_GENERATE
 	imply PSA_WANT_KEY_TYPE_ECC_PUBLIC_KEY
-	imply PSA_WANT_ALG_RSA_PKCS1V15_SIGN
-	imply PSA_WANT_KEY_TYPE_RSA_KEY_PAIR_GENERATE
-	imply PSA_WANT_KEY_TYPE_RSA_KEY_PAIR_IMPORT
-	imply PSA_WANT_KEY_TYPE_RSA_PUBLIC_KEY
+	imply PSA_WANT_ALG_RSA_PKCS1V15_SIGN if SSH_HOST_KEY_RSA
+	imply PSA_WANT_KEY_TYPE_RSA_KEY_PAIR_GENERATE if SSH_HOST_KEY_RSA
+	imply PSA_WANT_KEY_TYPE_RSA_KEY_PAIR_IMPORT if SSH_HOST_KEY_RSA
+	imply PSA_WANT_KEY_TYPE_RSA_PUBLIC_KEY if SSH_HOST_KEY_RSA
 
 if SSH_SERVER
 
@@ -121,8 +121,12 @@ config SSH_MAX_HOST_KEYS
 	default 1
 
 config SSH_HOST_KEY_RSA
-	bool "RSA host key support"
+	bool "RSA keys (ssh-rsa)"
 	default y
+	help
+	  RSA keys for the host key and for users. Leave them out where ECDSA
+	  and Ed25519 keys are enough: the RSA code of PSA and mbedTLS is then
+	  not built.
 
 config SSH_HOST_KEY_ECDSA_P256
 	bool "ECDSA P-256 keys (ecdsa-sha2-nistp256)"
@@ -147,10 +151,12 @@ config SSH_USER_KEY_ED25519
 
 config SSH_HOST_KEY_ALG_RSA_SHA2_256
 	bool "rsa-sha2-256 host key algorithm"
+	depends on SSH_HOST_KEY_RSA
 	default y
 
 config SSH_HOST_KEY_ALG_RSA_SHA2_512
 	bool "rsa-sha2-512 host key algorithm"
+	depends on SSH_HOST_KEY_RSA
 	imply PSA_WANT_ALG_SHA_512
 
 config SSH_IDENTITY_OVERRIDE_ENABLE

@@ -90,6 +90,7 @@ int ssh_auth_send_userauth_request_password(struct ssh_transport *transport,
 	return ret;
 }
 
+#ifdef CONFIG_SSH_HOST_KEY_ALG_RSA_SHA2_256
 static int ssh_auth_send_userauth_request_pubkey(struct ssh_transport *transport,
 						 const char *user_name, int host_key_index)
 {
@@ -148,6 +149,18 @@ static int ssh_auth_send_userauth_request_pubkey(struct ssh_transport *transport
 
 	return ret;
 }
+#else
+static int ssh_auth_send_userauth_request_pubkey(struct ssh_transport *transport,
+						 const char *user_name, int host_key_index)
+{
+	ARG_UNUSED(transport);
+	ARG_UNUSED(user_name);
+	ARG_UNUSED(host_key_index);
+
+	/* The client only signs with RSA keys */
+	return -ENOTSUP;
+}
+#endif
 #endif
 
 int ssh_auth_process_msg(struct ssh_transport *transport, uint8_t msg_id,
