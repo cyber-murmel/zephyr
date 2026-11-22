@@ -23,6 +23,15 @@
 extern "C" {
 #endif
 
+/** TX timestamp of one frame, in the PTP clock's units (see dwmac_tx_frame::stamp). */
+struct dwmac_tx_stamp {
+	uint32_t sec;
+	/** Sub-second field: ns with digital rollover, else units of 2^-31 s. */
+	uint32_t subsec;
+	/** False if the MAC gave no stamp or PTP support is off. */
+	bool valid;
+};
+
 /** One frame: b1 (l1 bytes, at least 1) then b2 (l2 bytes, may be 0), both until done runs. */
 struct dwmac_tx_frame {
 	const void *b1;
@@ -36,6 +45,12 @@ struct dwmac_tx_frame {
 	 */
 	void (*done)(void *arg);
 	void *arg;
+	/**
+	 * If non-NULL the MAC timestamps this frame and the frame always raises a TX interrupt
+	 * (even with ETH_DWMAC_TX_IRQ_EVERY > 1). Before done runs the driver fills *stamp. The
+	 * struct must stay valid until done runs.
+	 */
+	struct dwmac_tx_stamp *stamp;
 };
 
 /**

@@ -185,6 +185,8 @@ struct dwmac_priv {
 		void *arg;
 		/* a frame of dwmac_send_frames(), done or not: not the stack's net_pkt */
 		bool raw;
+		/* timestamp slot of the frame, or NULL */
+		struct dwmac_tx_stamp *stamp;
 	} tx_cb[NB_TX_DESCS];
 #endif
 #if CONFIG_ETH_DWMAC_TX_IRQ_EVERY > 1

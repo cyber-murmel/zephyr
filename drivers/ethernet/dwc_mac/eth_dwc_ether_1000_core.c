@@ -265,6 +265,10 @@ DWMAC_TX_FUNC int dwmac_send_frames(const struct device *dev, const struct dwmac
 			sys_cache_data_flush_range((void *)f[k].b1, f[k].l1);
 			d->des0 = TDES0_FLAGS_CSUM | dwmac_tx_ic(p) | TDES0_FS | TDES0_LS |
 				  (d_idx == NB_TX_DESCS - 1 ? TDES0_TER : 0U);
+			if (f[k].stamp != NULL) {
+				d->des0 |= TDES0_TTSE | TDES0_IC;
+			}
+			p->tx_cb[d_idx].stamp = f[k].stamp;
 			d->des1 = FIELD_PREP(TDES1_TBS1, f[k].l1);
 			d->des2 = phys_lo32((void *)f[k].b1);
 			if (f[k].l2 != 0U) {
@@ -344,6 +348,23 @@ static DWMAC_TX_FUNC void dwmac_tx_release(const struct device *dev)
 
 				p->tx_cb[d_idx].done = NULL;
 				p->tx_cb[d_idx].raw = false;
+				if (p->tx_cb[d_idx].stamp != NULL) {
+					struct dwmac_tx_stamp *st = p->tx_cb[d_idx].stamp;
+
+					p->tx_cb[d_idx].stamp = NULL;
+#if defined(CONFIG_PTP_CLOCK_DWC_MAC)
+					st->valid = (des0 & TDES0_TTSS) != 0U;
+#if defined(CONFIG_ETH_DWC_ETHER_1000_CORE_EDFE)
+					st->sec = d->des7;
+					st->subsec = d->des6;
+#else
+					st->sec = d->des3;
+					st->subsec = d->des2;
+#endif
+#else
+					st->valid = false;
+#endif
+				}
 				if (done != NULL) {
 					done(p->tx_cb[d_idx].arg);
 				}
@@ -438,7 +459,7 @@ static void dwmac_receive_timestamp(struct net_pkt *pkt __unused, struct dwmac_d
 
 #if defined(CONFIG_ETH_DWMAC_RX_FAST) && defined(CONFIG_PTP_CLOCK_DWC_MAC)
 /* The hardware stamp of a frame for the hook, as dwmac_receive_timestamp() reads it. */
-static void dwmac_rx_frame_timestamp(struct dwmac_rx_frame *f, const struct dwmac_dma_desc *d)
+static DWMAC_RX_FUNC void dwmac_rx_frame_timestamp(struct dwmac_rx_frame *f, const struct dwmac_dma_desc *d)
 {
 	uint32_t sec, subsec;
 
