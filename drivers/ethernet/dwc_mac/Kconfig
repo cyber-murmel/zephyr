@@ -55,13 +55,13 @@ config ETH_ESP32_DWC_RGMII_REF_MHZ
 	int "ESP32-S31 RGMII reference clock from the APLL in MHz (25, 50, 75, 100 or 125)"
 	depends on ETH_ESP32_DWC_ETHER_1000 && SOC_SERIES_ESP32S31
 	range 25 125
-	default 25
+	default 125
 	help
 	  The APLL output (5.3 to 125 MHz) is divided to the 125/25/2.5 MHz TX clock. Only
 	  multiples of 25 MHz are accepted (checked at build time), as the divider must give each
-	  link speed's clock within 100 ppm. 25 MHz serves 10 and 100 Mb/s; only 125 MHz also
-	  serves 1000 Mb/s. A link at a speed the clock cannot serve is kept without carrier, so
-	  with 25 MHz limit the PHY's default-speeds to 10/100 in the devicetree.
+	  link speed's clock within 100 ppm. 125 MHz serves all speeds, lower values 10 and
+	  100 Mb/s only. A link at a speed the clock cannot serve is kept without carrier, so with
+	  a lower value limit the PHY's default-speeds to 10/100 in the devicetree.
 
 config ETH_XMC_DWC_ETHER_1000
 	bool "Driver for DWC Ethernet MAC-based XMC4XXX"

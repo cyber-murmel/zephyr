@@ -139,13 +139,6 @@
 		/* PHYAD0-2 straps are pulled down: address 0 */
 		reg = <0>;
 		status = "disabled";
-		/*
-		 * The TX clock is made from a 25 MHz APLL (CONFIG_ETH_ESP32_DWC_RGMII_REF_MHZ),
-		 * which serves 10/100 Mb/s only. Remove this line together with setting that
-		 * option to 125 for gigabit.
-		 */
-		default-speeds = "10BASE Half-Duplex", "10BASE Full-Duplex",
-				 "100BASE Half-Duplex", "100BASE Full-Duplex";
 		reset-gpios = <&gpio0 7 GPIO_ACTIVE_LOW>;
 		reset-assert-duration-us = <10000>;
 		reset-deassertion-timeout-ms = <100>;
