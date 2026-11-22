@@ -176,7 +176,7 @@ static int ssh_server_thread_run(struct ssh_server *sshd)
 		return -1;
 	}
 
-	ret = zsock_listen(sshd->sock, 1);
+	ret = zsock_listen(sshd->sock, CONFIG_SSH_SERVER_LISTEN_BACKLOG);
 	if (ret < 0) {
 		NET_ERR("Failed to listen on TCP socket: %d", errno);
 		zsock_close(sshd->sock);
@@ -200,8 +200,24 @@ static int ssh_server_thread_run(struct ssh_server *sshd)
 	sshd->running = true;
 	NET_DBG("Waiting for connection...");
 
+	int64_t accept_after = 0;
+
 	while (true) {
 		void *addr_ptr;
+		bool slot_free = false;
+
+		/*
+		 * Take no connection while every slot is busy: it waits in the listen backlog until
+		 * a slot is free, instead of being accepted and closed at once. The same while accept() ran out of
+		 * resources (accept_after): the open connections go on meanwhile.
+		 */
+		for (int i = 2; i < ARRAY_SIZE(fds); i++) {
+			if (fds[i].fd == -1) {
+				slot_free = true;
+				break;
+			}
+		}
+		fds[0].fd = slot_free && k_uptime_get() >= accept_after ? sshd->sock : -1;
 
 		ret = zsock_poll(fds, ARRAY_SIZE(fds), timeout);
 		if (ret < 0) {
@@ -214,6 +230,7 @@ static int ssh_server_thread_run(struct ssh_server *sshd)
 			struct net_sockaddr_storage client_addr;
 			net_socklen_t client_addr_len = sizeof(client_addr);
 			struct ssh_transport *transport = NULL;
+			int slot = -1;
 			int client_sock;
 			char str[NET_INET6_ADDRSTRLEN];
 			char *addr_str;
@@ -222,6 +239,20 @@ static int ssh_server_thread_run(struct ssh_server *sshd)
 						   net_sad(&client_addr),
 						   &client_addr_len);
 			if (client_sock < 0) {
+				if (errno == ECONNABORTED || errno == EAGAIN || errno == EINTR) {
+					/* A client that gave up while it waited in the backlog */
+					NET_DBG("Accept: %d, connection dropped", errno);
+					goto accepted;
+				}
+
+				if (errno == ENFILE || errno == EMFILE || errno == ENOMEM ||
+				    errno == ENOBUFS) {
+					/* Out of sockets or buffers for now: try again, do not end the server */
+					NET_WARN("Accept: out of resources (%d)", errno);
+					accept_after = k_uptime_get() + 200;
+					goto accepted;
+				}
+
 				NET_ERR("Accept error (%d)", errno);
 				ret = -1;
 				break;
@@ -235,6 +266,7 @@ static int ssh_server_thread_run(struct ssh_server *sshd)
 					};
 
 					transport = &sshd->transport[i-2];
+					slot = i;
 					break;
 				}
 			}
@@ -278,6 +310,8 @@ static int ssh_server_thread_run(struct ssh_server *sshd)
 					      net_ntohs(net_sin(net_sad(&client_addr))->sin_port));
 					ssh_transport_close(transport);
 					zsock_close(transport->sock);
+					/* The slot is free again: its socket is closed */
+					fds[slot].fd = -1;
 				}
 			} else {
 				NET_DBG("Too many connections, refusing %s%s%s:%d",
@@ -289,6 +323,7 @@ static int ssh_server_thread_run(struct ssh_server *sshd)
 				zsock_close(client_sock);
 			}
 		}
+accepted:
 		if (fds[1].revents) {
 			zvfs_eventfd_t value;
 

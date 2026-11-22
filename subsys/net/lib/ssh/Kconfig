@@ -61,6 +61,15 @@ config SSH_SERVER_MAX_CLIENTS
 	int "SSH Server max clients (per server)"
 	default 1
 
+config SSH_SERVER_LISTEN_BACKLOG
+	int "SSH Server listen backlog"
+	default 1
+	help
+	  Number of connections that wait to be accepted while all the client
+	  slots are taken. The server accepts no connection while it has no
+	  free slot. Each waiting connection takes a network context
+	  (NET_MAX_CONTEXTS) and a connection handler (NET_MAX_CONN).
+
 config SSH_SERVER_THREAD_PRIORITY
 	int "SSH Server thread priority"
 	default 5
