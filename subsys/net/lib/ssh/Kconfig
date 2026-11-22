@@ -70,6 +70,38 @@ config SSH_SERVER_LISTEN_BACKLOG
 	  free slot. Each waiting connection takes a network context
 	  (NET_MAX_CONTEXTS) and a connection handler (NET_MAX_CONN).
 
+config SSH_SERVER_LOGIN_GRACE_TIME
+	int "SSH Server login grace time (seconds)"
+	default 120
+	help
+	  A connection that has not authenticated this long after it was
+	  accepted is closed. 0 never closes one. With few client slots a
+	  connection that sends nothing would otherwise keep users out.
+
+config SSH_SERVER_TCP_KEEPALIVE
+	bool "SSH Server TCP keep-alive"
+	select NET_TCP_KEEPALIVE
+	help
+	  Enable TCP keep-alive probes on the connections of clients, to notice
+	  one that vanished without closing it (a cable pulled, a crashed
+	  client) and give its slot back.
+
+if SSH_SERVER_TCP_KEEPALIVE
+
+config SSH_SERVER_TCP_KEEPALIVE_IDLE
+	int "SSH Server TCP keep-alive idle time (seconds)"
+	default 60
+
+config SSH_SERVER_TCP_KEEPALIVE_INTERVAL
+	int "SSH Server TCP keep-alive probe interval (seconds)"
+	default 10
+
+config SSH_SERVER_TCP_KEEPALIVE_COUNT
+	int "SSH Server TCP keep-alive probes before the connection is dropped"
+	default 3
+
+endif # SSH_SERVER_TCP_KEEPALIVE
+
 config SSH_SERVER_THREAD_PRIORITY
 	int "SSH Server thread priority"
 	default 5

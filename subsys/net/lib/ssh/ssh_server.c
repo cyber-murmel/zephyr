@@ -6,6 +6,7 @@
  */
 
 #include <zephyr/kernel.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/sys/util.h>
 #include <zephyr/zvfs/eventfd.h>
 
@@ -35,6 +36,29 @@ void ssh_server_foreach(ssh_service_server_cb_t cb, void *user_data)
 }
 
 static const char *banner_override;
+/*
+ * TCP keep-alive on the clients' connections (SSH_SERVER_TCP_KEEPALIVE): on, until the application pauses it. The
+ * server thread owns the sockets: it applies the wish when it wakes up (every second), so that no other thread
+ * touches a descriptor that may be closed or reused meanwhile.
+ */
+static atomic_t keepalive_want = ATOMIC_INIT(1);
+
+int ssh_server_set_tcp_keepalive(struct ssh_server *sshd, bool enable)
+{
+#ifdef CONFIG_SSH_SERVER_TCP_KEEPALIVE
+	if (sshd == NULL) {
+		return -EINVAL;
+	}
+
+	atomic_set(&keepalive_want, enable ? 1 : 0);
+
+	return 0;
+#else
+	ARG_UNUSED(sshd);
+	ARG_UNUSED(enable);
+	return -ENOTSUP;
+#endif
+}
 
 void ssh_server_set_banner(const char *banner)
 {
@@ -138,8 +162,8 @@ static int ssh_server_thread_run(struct ssh_server *sshd)
 	net_socklen_t addr_len = bind_addr->sa_family == NET_AF_INET ?
 		sizeof(struct net_sockaddr_in) : sizeof(struct net_sockaddr_in6);
 	int ret;
-	/* Wake up every 10 seconds to check timeouts */
-	const int timeout = 10000;
+	/* Wake up every second to check timeouts */
+	const int timeout = 1000;
 
 	NET_DBG("Starting SSH Server");
 
@@ -201,6 +225,7 @@ static int ssh_server_thread_run(struct ssh_server *sshd)
 	NET_DBG("Waiting for connection...");
 
 	int64_t accept_after = 0;
+	int keepalive_set = (int)atomic_get(&keepalive_want);
 
 	while (true) {
 		void *addr_ptr;
@@ -218,6 +243,23 @@ static int ssh_server_thread_run(struct ssh_server *sshd)
 			}
 		}
 		fds[0].fd = slot_free && k_uptime_get() >= accept_after ? sshd->sock : -1;
+
+#ifdef CONFIG_SSH_SERVER_TCP_KEEPALIVE
+		if ((int)atomic_get(&keepalive_want) != keepalive_set) {
+			int on;
+
+			keepalive_set = (int)atomic_get(&keepalive_want);
+			on = keepalive_set;
+
+			/* The open connections: the probes of an idle one stop, or start from now */
+			for (int i = 0; i < ARRAY_SIZE(sshd->transport); i++) {
+				if (sshd->transport[i].running) {
+					(void)zsock_setsockopt(sshd->transport[i].sock, ZSOCK_SOL_SOCKET,
+							       ZSOCK_SO_KEEPALIVE, &on, sizeof(on));
+				}
+			}
+		}
+#endif
 
 		ret = zsock_poll(fds, ARRAY_SIZE(fds), timeout);
 		if (ret < 0) {
@@ -257,6 +299,24 @@ static int ssh_server_thread_run(struct ssh_server *sshd)
 				ret = -1;
 				break;
 			}
+
+#ifdef CONFIG_SSH_SERVER_TCP_KEEPALIVE
+			{
+				int on = (int)atomic_get(&keepalive_want);
+				int idle = CONFIG_SSH_SERVER_TCP_KEEPALIVE_IDLE;
+				int interval = CONFIG_SSH_SERVER_TCP_KEEPALIVE_INTERVAL;
+				int count = CONFIG_SSH_SERVER_TCP_KEEPALIVE_COUNT;
+
+				(void)zsock_setsockopt(client_sock, ZSOCK_SOL_SOCKET, ZSOCK_SO_KEEPALIVE,
+						       &on, sizeof(on));
+				(void)zsock_setsockopt(client_sock, NET_IPPROTO_TCP, ZSOCK_TCP_KEEPIDLE,
+						       &idle, sizeof(idle));
+				(void)zsock_setsockopt(client_sock, NET_IPPROTO_TCP, ZSOCK_TCP_KEEPINTVL,
+						       &interval, sizeof(interval));
+				(void)zsock_setsockopt(client_sock, NET_IPPROTO_TCP, ZSOCK_TCP_KEEPCNT,
+						       &count, sizeof(count));
+			}
+#endif
 
 			for (int i = 2; i < ARRAY_SIZE(fds); i++) {
 				if (fds[i].fd == -1) {
@@ -349,8 +409,8 @@ accepted:
 					sshd->server_callback(sshd, &event,
 							      sshd->callback_user_data);
 
-					zsock_close(transport->sock);
 					ssh_transport_close(transport);
+					zsock_close(transport->sock);
 					fds[i].fd = -1;
 				}
 			}
@@ -366,6 +426,11 @@ accepted:
 			}
 
 			ret = ssh_transport_update(transport);
+			if (ret == 0 && !transport->authenticated &&
+			    sys_timepoint_expired(transport->login_expiry)) {
+				NET_DBG("Login grace time over, closing the connection");
+				ret = -ETIMEDOUT;
+			}
 			if (ret != 0) {
 				struct ssh_server_event event;
 
@@ -374,8 +439,8 @@ accepted:
 				sshd->server_callback(sshd, &event,
 						      sshd->callback_user_data);
 
-				zsock_close(transport->sock);
 				ssh_transport_close(transport);
+				zsock_close(transport->sock);
 				fds[i+2].fd = -1;
 			}
 		}
@@ -394,8 +459,8 @@ accepted:
 		event.client_disconnected.transport = transport;
 		sshd->server_callback(sshd, &event, sshd->callback_user_data);
 
-		zsock_close(transport->sock);
 		ssh_transport_close(transport);
+		zsock_close(transport->sock);
 	}
 
 	zsock_close(sshd->sock);

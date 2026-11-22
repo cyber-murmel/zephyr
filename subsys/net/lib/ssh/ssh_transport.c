@@ -146,6 +146,10 @@ int ssh_transport_start(struct ssh_transport *transport, bool server, void *pare
 	if (server) {
 		struct ssh_server *sshd = parent;
 
+		transport->login_expiry = sys_timepoint_calc(
+			CONFIG_SSH_SERVER_LOGIN_GRACE_TIME > 0 ?
+			K_SECONDS(CONFIG_SSH_SERVER_LOGIN_GRACE_TIME) : K_FOREVER);
+
 		/* Only offer what the server was started with */
 		if (sshd->password[0] == '\0') {
 			transport->auths_allowed_mask &= ~BIT(SSH_AUTH_PASSWORD);

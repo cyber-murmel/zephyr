@@ -177,16 +177,20 @@ int ssh_channel_exit(struct ssh_channel *channel, uint32_t exit_status)
 
 int ssh_channel_read(struct ssh_channel *channel, void *data, uint32_t len)
 {
+	struct ssh_transport *transport;
+
 	if (channel == NULL || !channel->in_use || !channel->open ||
 	    channel->remote_channel == UINT32_MAX || len > INT_MAX) {
 		return -EINVAL;
 	}
 
+	/* The transport thread may close the channel and reset the transport at any time */
+	transport = channel->transport;
 	len = ring_buf_get(&channel->rx_ring_buf, data, len);
 
-	if (channel->rx_window_rem == 0) {
+	if (channel->rx_window_rem == 0 && transport != NULL) {
 		/* Wake up the thread */
-		(void)ssh_transport_wakeup(channel->transport);
+		(void)ssh_transport_wakeup(transport);
 	}
 
 	return (int)len;
@@ -194,15 +198,20 @@ int ssh_channel_read(struct ssh_channel *channel, void *data, uint32_t len)
 
 int ssh_channel_write(struct ssh_channel *channel, const void *data, uint32_t len)
 {
+	struct ssh_transport *transport;
+
 	if (channel == NULL || !channel->in_use || !channel->open ||
 	    channel->remote_channel == UINT32_MAX || len > INT_MAX) {
 		return -EINVAL;
 	}
 
+	transport = channel->transport;
 	len = ring_buf_put(&channel->tx_ring_buf, data, len);
 
 	/* Wake up the thread */
-	(void)ssh_transport_wakeup(channel->transport);
+	if (transport != NULL) {
+		(void)ssh_transport_wakeup(transport);
+	}
 
 	return (int)len;
 }

@@ -113,6 +113,8 @@ struct ssh_transport {
 	ssh_transport_event_callback_t callback;
 	void *callback_user_data;
 	enum ssh_recv_state recv_state;
+	/* Server: the time by which the client has to be authenticated */
+	k_timepoint_t login_expiry;
 	uint32_t auths_allowed_mask;
 	uint32_t sig_algs_mask;
 	struct k_msgq user_request_msgq;

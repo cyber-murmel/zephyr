@@ -145,6 +145,23 @@ int ssh_server_start(struct ssh_server *sshd,
 void ssh_server_set_banner(const char *banner);
 
 /**
+ * @brief Pause or resume the TCP keep-alive probes of the clients
+ *
+ * Only with @kconfig{CONFIG_SSH_SERVER_TCP_KEEPALIVE}. A probe is a packet the
+ * system has to send and answer: an application that cannot afford that for
+ * a while (a stream on a single core) pauses them. A client that vanished is
+ * then found only after they resume. Applies to the open connections and to
+ * those accepted later.
+ *
+ * @param sshd Pointer to the SSH server instance.
+ * @param enable True to send probes, false to stop sending them.
+ *
+ * @retval 0 on success.
+ * @retval -ENOTSUP if the keep-alive is not enabled in the configuration.
+ */
+int ssh_server_set_tcp_keepalive(struct ssh_server *sshd, bool enable);
+
+/**
  * @brief Stop an SSH server
  *
  * @param sshd Pointer to the SSH server instance to stop.
