@@ -170,6 +170,9 @@ struct dwmac_priv {
 
 	struct k_spinlock spinlock;
 
+	/* the platform refused the speed of the last link up (1000 core), logged once */
+	bool link_refused;
+
 #ifdef CONFIG_ETH_DWC_ETHER_QOS_CORE
 	/* given by the MAC interrupt when an MDIO transaction completes */
 	struct k_sem mdio_done;
@@ -264,9 +267,22 @@ struct dwmac_priv {
 
 int dwmac_probe(const struct device *dev);
 int dwmac_bus_init(const struct device *dev);
+/*
+ * Undoes dwmac_bus_init(). Called by the 1000 core when probing fails after dwmac_bus_init()
+ * succeeded, and by dwmac_bus_init() itself when a late step (the PTP clock) fails. The default
+ * implementation does nothing.
+ */
+void dwmac_bus_deinit(const struct device *dev);
 int dwmac_platform_init(const struct device *dev);
 void dwmac_setup_multicast_filter(const struct device *dev, const struct ethernet_filter *filter);
 void dwmac_isr(const struct device *ddev);
+/*
+ * Called by the 1000 core whenever the PHY reports a link up, after MACCR has been updated.
+ * Platforms feeding the MAC from a speed-dependent clock override this to retune it. Return a
+ * negative errno when the platform cannot serve that speed: the core then keeps the carrier off.
+ * The default implementation returns 0.
+ */
+int dwmac_platform_set_link_speed(const struct device *dev, enum phy_link_speed speed);
 /*
  * Called by the QoS core whenever the PHY reports a link at a new speed, after
  * MAC_CONF has been updated. Platforms feeding the MAC from a speed-dependent
@@ -1463,6 +1479,7 @@ extern const struct ethernet_api dwmac_api;
 #define DWMAC_MACHTHR    (DWMAC_MAC_OFFSET + 0x0008)
 #define DWMAC_MACHTLR    (DWMAC_MAC_OFFSET + 0x000C)
 #define DWMAC_MACVERR    (DWMAC_MAC_OFFSET + 0x0020)
+#define DWMAC_MACIMR     (DWMAC_MAC_OFFSET + 0x003C)
 #define DWMAC_MACAHR(n)  (DWMAC_MAC_OFFSET + 0x0040 + 8 * (n))
 #define DWMAC_MACALR(n)  (DWMAC_MAC_OFFSET + 0x0044 + 8 * (n))
 #define DWMAC_MACA0HR    DWMAC_MACAHR(0)
@@ -1471,6 +1488,9 @@ extern const struct ethernet_api dwmac_api;
 /* MAC version register bits */
 #define DWMAC_MACVERR_SNPSVER GENMASK(7, 0)
 #define DWMAC_CORE_3_70       0x37U
+
+/* MACIMR: interrupt mask */
+#define DWMAC_MACIMR_RGSMIIIM BIT(0) /* RGMII/SMII link status */
 
 /* MAC address high register bits (entries 1 and up) */
 #define DWMAC_MACAHR_AE  BIT(31)

@@ -64,10 +64,15 @@ static uint32_t phys_lo32(void *addr)
 	return (uint32_t)(uintptr_t)addr;
 }
 
-static enum ethernet_hw_caps dwmac_caps(const struct device *dev __unused,
+static enum ethernet_hw_caps dwmac_caps(const struct device *dev __maybe_unused,
 					struct net_if *iface __unused)
 {
 	return ETHERNET_LINK_10BASE | ETHERNET_LINK_100BASE
+#ifdef CONFIG_ETH_DWC_ETHER_1000_CORE_REPORT_1000M
+	       | ((((struct dwmac_priv *)dev->data)->feature0 & DWMAC_HWFR_1000) != 0U
+			  ? ETHERNET_LINK_1000BASE
+			  : 0)
+#endif
 #ifdef CONFIG_NET_PROMISCUOUS_MODE
 	       | ETHERNET_PROMISC_MODE
 #endif
@@ -468,12 +473,24 @@ static int dwmac_set_config(const struct device *dev, struct net_if *iface __unu
 	return 0;
 }
 
+__weak int dwmac_platform_set_link_speed(const struct device *dev __unused,
+					 enum phy_link_speed speed __unused)
+{
+	return 0;
+}
+
+__weak void dwmac_bus_deinit(const struct device *dev __unused)
+{
+}
+
 static void phy_link_state_changed(const struct device *phy_dev __unused,
 				   struct phy_link_state *state, void *user_data)
 {
 	const struct device *dev = user_data;
 	struct dwmac_priv *p = dev->data;
 	uint32_t reg;
+	int ret;
+	bool carrier = state->is_up;
 
 	if (state->is_up) {
 		reg = DWMAC_REG_READ(DWMAC_MACCR);
@@ -493,9 +510,21 @@ static void phy_link_state_changed(const struct device *phy_dev __unused,
 		}
 
 		DWMAC_REG_WRITE(DWMAC_MACCR, reg);
+
+		ret = dwmac_platform_set_link_speed(dev, state->speed);
+		if (ret < 0) {
+			if (!p->link_refused) {
+				LOG_ERR("link speed not supported by the platform (%d), "
+					"carrier stays off", ret);
+			}
+			carrier = false;
+		}
+		p->link_refused = ret < 0;
+	} else {
+		p->link_refused = false;
 	}
 
-	net_eth_carrier_set(p->iface, state->is_up);
+	net_eth_carrier_set(p->iface, carrier);
 }
 
 static const struct device *dwmac_get_phy(const struct device *dev, struct net_if *iface __unused)
@@ -636,6 +665,7 @@ int dwmac_probe(const struct device *dev)
 	while ((DWMAC_REG_READ(DWMAC_DMABMR) & DWMAC_DMABMR_SR) != 0U) {
 		if (sys_timepoint_expired(timeout)) {
 			LOG_ERR("unable to reset hardware");
+			dwmac_bus_deinit(dev);
 			return -EIO;
 		}
 	}
@@ -692,6 +722,7 @@ int dwmac_probe(const struct device *dev)
 
 	ret = dwmac_platform_init(dev);
 	if (ret < 0) {
+		dwmac_bus_deinit(dev);
 		return ret;
 	}
 
@@ -699,7 +730,7 @@ int dwmac_probe(const struct device *dev)
 	memset(p->rx_descs, 0, NB_RX_DESCS * sizeof(struct dwmac_dma_desc));
 
 	reg_val = DWMAC_REG_READ(DWMAC_DMABMR) & ~DWMAC_DMABMR_PBL;
-	reg_val |= FIELD_PREP(DWMAC_DMABMR_PBL, 32);
+	reg_val |= FIELD_PREP(DWMAC_DMABMR_PBL, DT_PROP_OR(DWMAC_DT_NODE, snps_pbl, 32));
 
 	if (IS_ENABLED(CONFIG_ETH_DWC_ETHER_1000_CORE_EDFE)) {
 		reg_val |= DWMAC_DMABMR_EDFE;

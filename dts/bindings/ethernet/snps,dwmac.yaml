@@ -20,6 +20,15 @@ properties:
       When present, this fixed value is used directly instead of deriving
       the MDIO clock range from the MAC clock rate.
 
+  snps,pbl:
+    type: int
+    enum: [1, 2, 4, 8, 16, 32]
+    description: |
+      Programmable burst length of the DMA, in beats of the DMA bus width.
+      Used by the 10/100/1000 core. Absent: 32. It has to stay below the
+      size of the RX FIFO in beats, or a frame larger than the FIFO overflows
+      it.
+
   snps,multicast-filter-bins:
     type: int
     enum: [64, 128, 256]
