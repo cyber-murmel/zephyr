@@ -21,6 +21,7 @@ LOG_MODULE_REGISTER(esp32_wifi, CONFIG_WIFI_LOG_LEVEL);
 #include <zephyr/net/wifi_nm.h>
 #endif
 #include <zephyr/device.h>
+#include <zephyr/drivers/wifi/esp_wifi/esp_wifi.h>
 #include <zephyr/pm/device.h>
 #include <zephyr/kernel.h>
 #include <soc.h>
@@ -138,6 +139,9 @@ struct esp32_wifi_runtime {
  */
 #define ESP32_WIFI_EVENT_DATA_MAX 64
 
+/* How long esp32_wifi_shutdown() waits for the stop events. */
+#define ESP32_WIFI_STOP_TIMEOUT_MS 5000
+
 /* 2.4 GHz channel 14 is passive-only; 5 GHz channels 52-144 require DFS. */
 #define ESP32_WIFI_CHAN_14     14
 #define ESP32_WIFI_DFS_CHAN_LO 52
@@ -188,7 +192,12 @@ static const char esp32_wifi_internal_event[] __maybe_unused = "esp32_wifi_inter
 enum esp32_wifi_internal_event_id {
 	ESP32_WIFI_EVENT_ROAM_TIMEOUT,
 	ESP32_WIFI_EVENT_RSSI_RECOVER,
+	/* Ends the event task (esp32_wifi_shutdown()). */
+	ESP32_WIFI_EVENT_EXIT,
 };
+
+/* Set once the driver is shut down: the library posts nothing more. */
+static atomic_t esp32_wifi_down;
 
 K_MSGQ_DEFINE(esp32_wifi_event_msgq, sizeof(struct esp32_wifi_event),
 	      CONFIG_ESP32_WIFI_EVENT_QUEUE_SIZE, 4);
@@ -256,8 +265,15 @@ static void wifi_event_handler(uint64_t mgmt_event, struct net_if *iface, void *
 	}
 }
 
-NET_MGMT_REGISTER_EVENT_HANDLER(esp32_wifi_events, ESP32_WIFI_IPV4_EVENT_MASK, wifi_event_handler,
-				NULL);
+/* Added when the driver initializes and removed when it shuts down. */
+static struct net_mgmt_event_callback esp32_wifi_ipv4_cb;
+
+static void esp32_wifi_ipv4_event(struct net_mgmt_event_callback *cb, uint64_t mgmt_event,
+				  struct net_if *iface)
+{
+	ARG_UNUSED(cb);
+	wifi_event_handler(mgmt_event, iface, NULL, 0, NULL);
+}
 #endif /* CONFIG_NET_IPV4 */
 
 static void esp32_wifi_tx_done(uint8_t ifidx, uint8_t *data __unused, uint16_t *data_len __unused,
@@ -1360,6 +1376,10 @@ static void esp32_wifi_event_task(void *p1, void *p2, void *p3)
 	while (true) {
 		k_msgq_get(&esp32_wifi_event_msgq, &evt, K_FOREVER);
 
+		if (evt.base == ESP32_WIFI_INTERNAL_EVENT && evt.id == ESP32_WIFI_EVENT_EXIT) {
+			return;
+		}
+
 		esp_wifi_event_handler(evt.base, evt.id, evt.data_size ? evt.data : NULL,
 				       evt.data_size, 0);
 
@@ -1394,6 +1414,10 @@ esp_err_t esp_event_post(esp_event_base_t event_base, int32_t event_id, const vo
 		.data_size = 0,
 	};
 	k_timeout_t timeout = K_NO_WAIT;
+
+	if (atomic_get(&esp32_wifi_down) != 0) {
+		return ESP_FAIL;
+	}
 
 #if defined(CONFIG_ESP32_WIFI_RRM_SUPPORT)
 	/* The driver does not request neighbor reports, but an access point can
@@ -2462,7 +2486,105 @@ static int esp32_wifi_dev_init(const struct device *dev)
 		LOG_WRN("Unable to set the Wi-Fi power save mode: %d", ret);
 	}
 
+#if defined(CONFIG_NET_IPV4)
+	net_mgmt_init_event_callback(&esp32_wifi_ipv4_cb, esp32_wifi_ipv4_event,
+				     ESP32_WIFI_IPV4_EVENT_MASK);
+	net_mgmt_add_event_callback(&esp32_wifi_ipv4_cb);
+#endif
+
 	return pm_device_driver_init(dev, esp32_wifi_pm_action);
+}
+
+/* Wait for the event task to take the station (and softAP) to stopped. */
+static int esp32_wifi_wait_stopped(void)
+{
+	for (int i = 0; i < ESP32_WIFI_STOP_TIMEOUT_MS / 10; i++) {
+		if (esp32_data.state == ESP32_STA_STOPPED
+#if defined(CONFIG_ESP32_WIFI_AP_STA_MODE)
+		    && esp32_ap_sta_data.state != ESP32_AP_STARTED &&
+		    esp32_ap_sta_data.state != ESP32_AP_CONNECTED
+#endif
+		) {
+			return 0;
+		}
+		k_msleep(10);
+	}
+
+	return -ETIMEDOUT;
+}
+
+int esp32_wifi_shutdown(const struct device *dev)
+{
+	struct esp32_wifi_event exit_evt = {
+		.base = ESP32_WIFI_INTERNAL_EVENT,
+		.id = ESP32_WIFI_EVENT_EXIT,
+	};
+#if defined(CONFIG_ESP32_WIFI_WNM_SUPPORT) || defined(CONFIG_ESP32_WIFI_SIGNAL_CHANGE_EVENT)
+	struct k_work_sync sync;
+#endif
+	esp_err_t err;
+	int ret;
+
+	if (!device_is_ready(dev) || atomic_get(&esp32_wifi_down) != 0) {
+		return -EALREADY;
+	}
+
+#if defined(CONFIG_WIFI_ESP32_MESH)
+	if (esp_wifi_mesh_is_active()) {
+		return -EBUSY;
+	}
+#endif
+
+	/* Not connected is not an error here. */
+	(void)esp_wifi_disconnect();
+#if defined(CONFIG_ESP32_WIFI_WNM_SUPPORT)
+	(void)k_work_cancel_delayable_sync(&esp32_data.roam_timeout_work, &sync);
+#endif
+#if defined(CONFIG_ESP32_WIFI_SIGNAL_CHANGE_EVENT)
+	(void)k_work_cancel_delayable_sync(&esp32_data.rssi_recover_work, &sync);
+#endif
+
+	/* Stops DHCP and address conflict detection on the interface. */
+	(void)net_if_down(esp32_wifi_iface);
+#if defined(CONFIG_ESP32_WIFI_AP_STA_MODE)
+	(void)net_if_down(esp32_wifi_iface_ap);
+#endif
+
+	err = esp_wifi_stop();
+	if (err != ESP_OK) {
+		LOG_ERR("Unable to stop the Wi-Fi: %d", err);
+		return -EIO;
+	}
+
+	ret = esp32_wifi_wait_stopped();
+	if (ret != 0) {
+		LOG_ERR("The Wi-Fi did not stop");
+		return ret;
+	}
+
+	/* Deinitializes the supplicant, the coexistence and the library's tasks as well. */
+	err = esp_wifi_deinit();
+	if (err != ESP_OK) {
+		LOG_ERR("Unable to deinitialize the Wi-Fi: %d", err);
+		return -EIO;
+	}
+
+#if defined(CONFIG_NET_IPV4)
+	net_mgmt_del_event_callback(&esp32_wifi_ipv4_cb);
+#endif
+
+	/* Nothing posts from here, and the event task is not aborted: it may hold net locks. */
+	atomic_set(&esp32_wifi_down, 1);
+	ret = k_msgq_put(&esp32_wifi_event_msgq, &exit_evt, K_SECONDS(1));
+	if (ret == 0) {
+		ret = k_thread_join(esp32_wifi_event_tid, K_SECONDS(5));
+	}
+	if (ret != 0) {
+		LOG_ERR("The event task did not end (%d)", ret);
+		return -ETIMEDOUT;
+	}
+
+	return 0;
 }
 
 static int esp32_wifi_set_config(const struct device *dev __unused,
