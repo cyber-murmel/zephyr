@@ -233,6 +233,15 @@ config NET_SHELL_SSH_SUPPORTED
 	default y
 	depends on NET_SHELL_SHOW_DISABLED_COMMANDS || SSH_SHELL
 
+config NET_SHELL_SSH_KEYGEN
+	bool "SSH key commands (net ssh_key)"
+	default y
+	depends on SSH
+	help
+	  Shell commands to generate, import, export, save and load the keys of
+	  the SSH library. They can print private keys: leave them out where
+	  the shell is reachable by users that must not see them.
+
 config NET_SHELL_DYN_CMD_COMPLETION
 	bool "Network shell dynamic command completion"
 	default y
