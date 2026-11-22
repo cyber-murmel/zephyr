@@ -135,48 +135,51 @@ static int dwmac_send(const struct device *dev, struct net_pkt *pkt)
 		}
 	}
 
-	first_d_idx = p->tx_desc_head;
-	d_idx = first_d_idx;
-	des0_flags = TDES0_FLAGS_DEFAULT;
-
-	NET_PKT_FRAG_FOR_EACH(pkt, frag) {
-		LOG_DBG("tx frag %p len=%zu", frag, frag->len);
-
-		sys_cache_data_flush_range(frag->data, frag->len);
-
-		d = &p->tx_descs[d_idx];
-		d->des0 = des0_flags;
-
-		if (d_idx == NB_TX_DESCS - 1) {
-			d->des0 |= TDES0_TER;
-		}
-
-		d->des1 = FIELD_PREP(TDES1_TBS1, frag->len);
-		d->des2 = phys_lo32(frag->data);
-
-		if (frag->frags != NULL) {
-			frag = frag->frags;
-			d->des1 |= FIELD_PREP(TDES1_TBS2, frag->len);
-			d->des3 = phys_lo32(frag->data);
-			sys_cache_data_flush_range(frag->data, frag->len);
-		}
-
-		des0_flags = TDES0_OWN | TDES0_FLAGS_DEFAULT;
-		INC_WRAP(d_idx, NB_TX_DESCS);
-
-		if (frag->frags == NULL) {
-			d->des0 |= TDES0_LS;
-		}
-	}
-
-	des0_flags = TDES0_OWN | TDES0_FS;
-
-	if (IS_ENABLED(CONFIG_PTP_CLOCK_DWC_MAC) &&
-		net_pkt_is_tx_timestamping(pkt)) {
-		des0_flags |= TDES0_TTSE;
-	}
-
+	/* the head index is claimed and the descriptors are filled under the lock: a second sender
+	 * (a thread of the application beside the stack's) takes its own descriptors
+	 */
 	K_SPINLOCK(&p->spinlock) {
+		first_d_idx = p->tx_desc_head;
+		d_idx = first_d_idx;
+		des0_flags = TDES0_FLAGS_DEFAULT;
+
+		NET_PKT_FRAG_FOR_EACH(pkt, frag) {
+			LOG_DBG("tx frag %p len=%zu", frag, frag->len);
+
+			sys_cache_data_flush_range(frag->data, frag->len);
+
+			d = &p->tx_descs[d_idx];
+			d->des0 = des0_flags;
+
+			if (d_idx == NB_TX_DESCS - 1) {
+				d->des0 |= TDES0_TER;
+			}
+
+			d->des1 = FIELD_PREP(TDES1_TBS1, frag->len);
+			d->des2 = phys_lo32(frag->data);
+
+			if (frag->frags != NULL) {
+				frag = frag->frags;
+				d->des1 |= FIELD_PREP(TDES1_TBS2, frag->len);
+				d->des3 = phys_lo32(frag->data);
+				sys_cache_data_flush_range(frag->data, frag->len);
+			}
+
+			des0_flags = TDES0_OWN | TDES0_FLAGS_DEFAULT;
+			INC_WRAP(d_idx, NB_TX_DESCS);
+
+			if (frag->frags == NULL) {
+				d->des0 |= TDES0_LS;
+			}
+		}
+
+		des0_flags = TDES0_OWN | TDES0_FS;
+
+		if (IS_ENABLED(CONFIG_PTP_CLOCK_DWC_MAC) &&
+			net_pkt_is_tx_timestamping(pkt)) {
+			des0_flags |= TDES0_TTSE;
+		}
+
 		net_pkt_ref(pkt);
 		k_fifo_put(&p->tx_queue, pkt);
 
@@ -197,10 +200,12 @@ static int dwmac_send(const struct device *dev, struct net_pkt *pkt)
 static void dwmac_tx_release(const struct device *dev)
 {
 	struct dwmac_priv *p = dev->data;
-	unsigned int d_idx;
+	unsigned int d_idx, freed = 0U;
 	struct dwmac_dma_desc *d;
+	k_spinlock_key_t key;
 	uint32_t des0;
 
+	key = k_spin_lock(&p->spinlock);
 	for (d_idx = p->tx_desc_tail; d_idx != p->tx_desc_head; INC_WRAP(d_idx, NB_TX_DESCS)) {
 		d = &p->tx_descs[d_idx];
 		des0 = d->des0;
@@ -238,10 +243,15 @@ static void dwmac_tx_release(const struct device *dev)
 			}
 		}
 
-		k_sem_give(&p->free_tx_descs);
+		freed++;
 	}
 
 	p->tx_desc_tail = d_idx;
+	k_spin_unlock(&p->spinlock, key);
+
+	while (freed-- > 0U) {
+		k_sem_give(&p->free_tx_descs);
+	}
 }
 
 #if defined(CONFIG_PTP_CLOCK_DWC_MAC)
