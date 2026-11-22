@@ -151,6 +151,30 @@ int ssh_channel_request_shell(struct ssh_channel *channel)
 }
 #endif
 
+#ifdef CONFIG_SSH_SERVER
+int ssh_channel_exit(struct ssh_channel *channel, uint32_t exit_status)
+{
+	struct ssh_transport_user_request request;
+	struct ssh_transport *transport;
+
+	if (channel == NULL || !channel->in_use || !channel->open ||
+	    channel->remote_channel == UINT32_MAX) {
+		return -EINVAL;
+	}
+
+	transport = channel->transport;
+	if (transport == NULL || !transport->running || !transport->server) {
+		return -EINVAL;
+	}
+
+	request.type = SSH_TRANSPORT_USER_REQUEST_CHANNEL_EXIT;
+	request.channel_exit.channel = channel;
+	request.channel_exit.exit_status = exit_status;
+
+	return ssh_transport_queue_user_request(transport, &request);
+}
+#endif
+
 int ssh_channel_read(struct ssh_channel *channel, void *data, uint32_t len)
 {
 	if (channel == NULL || !channel->in_use || !channel->open ||
@@ -436,6 +460,22 @@ int ssh_connection_process_msg(struct ssh_transport *transport, uint8_t msg_id,
 		event.type = SSH_CHANNEL_EVENT_REQUEST;
 		event.channel_request.type = req_type;
 		event.channel_request.want_reply = want_reply;
+		event.channel_request.data = NULL;
+		event.channel_request.data_len = 0;
+
+		if (req_type == SSH_CHANNEL_REQUEST_EXEC ||
+		    req_type == SSH_CHANNEL_REQUEST_SUBSYSTEM) {
+			struct ssh_string request_data;
+
+			/* The command line or the subsystem name */
+			if (!ssh_payload_read_string(rx_pkt, &request_data) ||
+			    !ssh_payload_read_complete(rx_pkt)) {
+				NET_ERR("Length error");
+				return -1;
+			}
+			event.channel_request.data = request_data.data;
+			event.channel_request.data_len = request_data.len;
+		}
 		channel->callback(channel, &event, channel->user_data);
 
 		ret = 0;
@@ -999,6 +1039,51 @@ int ssh_connection_send_channel_close(struct ssh_transport *transport,
 	ret = ssh_transport_send_packet(transport, &payload);
 	if (ret < 0) {
 		NET_DBG("Failed to send %s (%d)", "CHANNEL_CLOSE", ret);
+	}
+
+	return ret;
+}
+
+int ssh_connection_send_channel_exit_status(struct ssh_transport *transport,
+					    uint32_t recipient_channel, uint32_t exit_status)
+{
+	const struct ssh_string request_type = SSH_STRING_LITERAL("exit-status");
+	int ret;
+
+	SSH_PAYLOAD_BUF(payload, transport->tx_buf);
+
+	if (!ssh_payload_skip_bytes(&payload, SSH_PKT_MSG_ID_OFFSET) ||
+	    !ssh_payload_write_byte(&payload, SSH_MSG_CHANNEL_REQUEST) ||
+	    !ssh_payload_write_u32(&payload, recipient_channel) ||
+	    !ssh_payload_write_string(&payload, &request_type) ||
+	    !ssh_payload_write_bool(&payload, false) ||
+	    !ssh_payload_write_u32(&payload, exit_status)) {
+		return -ENOBUFS;
+	}
+
+	ret = ssh_transport_send_packet(transport, &payload);
+	if (ret < 0) {
+		NET_DBG("Failed to send %s (%d)", "CHANNEL_REQUEST exit-status", ret);
+	}
+
+	return ret;
+}
+
+int ssh_connection_send_channel_eof(struct ssh_transport *transport, uint32_t recipient_channel)
+{
+	int ret;
+
+	SSH_PAYLOAD_BUF(payload, transport->tx_buf);
+
+	if (!ssh_payload_skip_bytes(&payload, SSH_PKT_MSG_ID_OFFSET) ||
+	    !ssh_payload_write_byte(&payload, SSH_MSG_CHANNEL_EOF) ||
+	    !ssh_payload_write_u32(&payload, recipient_channel)) {
+		return -ENOBUFS;
+	}
+
+	ret = ssh_transport_send_packet(transport, &payload);
+	if (ret < 0) {
+		NET_DBG("Failed to send %s (%d)", "CHANNEL_EOF", ret);
 	}
 
 	return ret;

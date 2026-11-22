@@ -54,6 +54,10 @@ int ssh_connection_send_channel_extended_data(struct ssh_transport *transport,
 					      uint32_t data_type_code, const void *data,
 					      uint32_t data_len);
 
+int ssh_connection_send_channel_exit_status(struct ssh_transport *transport,
+					    uint32_t recipient_channel, uint32_t exit_status);
+int ssh_connection_send_channel_eof(struct ssh_transport *transport, uint32_t recipient_channel);
+
 int ssh_connection_send_window_adjust(struct ssh_transport *transport,
 				      uint32_t recipient_channel, uint32_t bytes_to_add);
 

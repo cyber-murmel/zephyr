@@ -99,7 +99,15 @@ struct ssh_channel_event_channel_request {
 	enum ssh_channel_request_type type;
 	/** True if the peer expects a reply. */
 	bool want_reply;
-	/* TODO: Union of request type data */
+	/**
+	 * The command line of an exec request or the name of a subsystem
+	 * request, not NUL terminated; NULL for other requests. Valid only
+	 * during the callback.
+	 */
+	const uint8_t *data;
+	/** Length of @a data in bytes. */
+	uint32_t data_len;
+	/* TODO: Union of the other request type data */
 };
 
 /** Data for SSH_CHANNEL_EVENT_REQUEST_RESULT event. */
@@ -254,6 +262,21 @@ int ssh_transport_channel_open(struct ssh_transport *transport,
  */
 int ssh_channel_open_result(struct ssh_channel *channel, bool success,
 			    ssh_channel_event_callback_t callback, void *user_data);
+
+/**
+ * @brief End a channel after the command it runs.
+ *
+ * Once everything written with ssh_channel_write() and
+ * ssh_channel_write_stderr() has been sent, send the exit status, an
+ * end-of-file and close the channel. The channel callback then receives
+ * @ref SSH_CHANNEL_EVENT_CLOSED.
+ *
+ * @param channel Pointer to the SSH channel.
+ * @param exit_status Exit status of the command.
+ *
+ * @return 0 on success, or a negative error code on failure.
+ */
+int ssh_channel_exit(struct ssh_channel *channel, uint32_t exit_status);
 
 #endif /* CONFIG_SSH_SERVER || __DOXYGEN__ */
 

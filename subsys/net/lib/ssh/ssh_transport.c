@@ -732,6 +732,26 @@ int update_channels(struct ssh_transport *transport)
 			}
 		}
 
+		/* The server ended the channel: tell the exit status once everything is sent */
+		if (channel->exit_pending && ring_buf_is_empty(&channel->tx_ring_buf) &&
+		    ring_buf_is_empty(&channel->tx_stderr_ring_buf)) {
+			ret = ssh_connection_send_channel_exit_status(
+				transport, channel->remote_channel, channel->exit_status);
+			if (ret == 0) {
+				ret = ssh_connection_send_channel_eof(transport,
+								      channel->remote_channel);
+			}
+			if (ret == 0) {
+				ret = ssh_connection_send_channel_close(transport,
+									channel->remote_channel);
+			}
+			ssh_connection_free_channel(channel);
+			if (ret != 0) {
+				break;
+			}
+			continue;
+		}
+
 		/* Adjust RX window */
 		if (channel->rx_window_rem == 0) {
 			uint32_t available_space;
@@ -898,6 +918,18 @@ static int process_user_request(struct ssh_transport *transport,
 
 		return ret;
 	}
+#ifdef CONFIG_SSH_SERVER
+	case SSH_TRANSPORT_USER_REQUEST_CHANNEL_EXIT: {
+		struct ssh_channel *channel = request->channel_exit.channel;
+
+		if (channel->in_use && channel->open) {
+			channel->exit_status = request->channel_exit.exit_status;
+			channel->exit_pending = true;
+		}
+
+		return 0;
+	}
+#endif
 	case SSH_TRANSPORT_USER_REQUEST_CHANNEL_CLOSE: {
 		struct ssh_channel *channel = request->channel_close.channel;
 		int ret = 0;
