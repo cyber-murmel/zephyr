@@ -366,14 +366,20 @@ SECTIONS
     *libdrivers__flash.a:flash_esp32.*(.literal .text .literal.* .text.*)
     *libzephyr.a:log_noos.*(.literal .text .literal.* .text.*)
     *libdrivers__timer.a:esp32_sys_timer.*(.literal .text .literal.* .text.*)
+#if !defined(CONFIG_ESP32S31_LOG_CODE_IN_FLASH)
     *libzephyr.a:log_core.*(.literal .text .literal.* .text.*)
     *libzephyr.a:cbprintf_complete.*(.literal .text .literal.* .text.*)
+#endif
     *libzephyr.a:printk.*(.literal.printk .literal.vprintk .literal.char_out .text.printk .text.vprintk .text.char_out)
+#if !defined(CONFIG_ESP32S31_LOG_CODE_IN_FLASH)
     *libzephyr.a:log_msg.*(.literal .text .literal.* .text.*)
     *libzephyr.a:log_list.*(.literal .text .literal.* .text.*)
+#endif
     *libdrivers__console.a:uart_console.*(.literal.console_out .text.console_out)
+#if !defined(CONFIG_ESP32S31_LOG_CODE_IN_FLASH)
     *libzephyr.a:log_output.*(.literal .text .literal.* .text.*)
     *libzephyr.a:log_backend_uart.*(.literal .text .literal.* .text.*)
+#endif
     *libzephyr.a:rtc_*.*(.literal .text .literal.* .text.*)
     *libzephyr.a:periph_ctrl.*(.literal .text .literal.* .text.*)
     *libzephyr.a:regi2c_ctrl.*(.literal .text .literal.* .text.*)
@@ -452,8 +458,10 @@ SECTIONS
     *libzephyr.a:uart_hal_iram.*(.literal .literal.* .text .text.*)
     *libzephyr.a:esp_rom_print.*(.literal .literal.* .text .text.*)
     *libzephyr.a:clk_utils.*(.literal .literal.* .text .text.*)
+#if !defined(CONFIG_ESP32S31_INIT_CODE_IN_FLASH)
     *libzephyr.a:pmu_init.*(.literal .literal.* .text .text.*)
     *libzephyr.a:pmu_param.*(.literal .literal.* .text .text.*)
+#endif
     *libzephyr.a:pmu_sleep.*(.literal .literal.* .text .text.*)
 #if defined(CONFIG_ESP32_PM_SLP_IRAM_OPT)
     *libzephyr.a:temperature_sensor_hal.*(.literal.temperature_sensor_hal_get_raw_value .text.temperature_sensor_hal_get_raw_value)
@@ -490,7 +498,9 @@ SECTIONS
 
     /* [mapping:esp_psram] */
     *libzephyr.a:esp_psram_impl_ap_oct.*(.literal .literal.* .text .text.*)
+#if !defined(CONFIG_ESP32S31_INIT_CODE_IN_FLASH)
     *libzephyr.a:esp_psram.*(.literal .literal.* .text .text.*)
+#endif
     *libzephyr.a:mspi_timing_config.*(.literal .literal.* .text .text.*)
     *libzephyr.a:mspi_timing_tuning.*(.literal .literal.* .text .text.*)
     *libzephyr.a:mspi_timing_by_dqs.*(.literal .literal.* .text .text.*)
@@ -659,10 +669,12 @@ SECTIONS
      * when flash cache is disabled */
     *libkernel.a:fatal.*(.rodata .rodata.* .srodata .srodata.*)
     *libkernel.a:init.*(.rodata .rodata.* .srodata .srodata.*)
+#if !defined(CONFIG_ESP32S31_LOG_CODE_IN_FLASH)
     *libzephyr.a:cbprintf_complete*(.rodata .rodata.* .srodata .srodata.*)
     *libzephyr.a:log_core.*(.rodata .rodata.* .srodata .srodata.*)
     *libzephyr.a:log_backend_uart.*(.rodata .rodata.* .srodata .srodata.*)
     *libzephyr.a:log_output.*(.rodata .rodata.* .srodata .srodata.*)
+#endif
     *libdrivers__flash.a:flash_esp32.*(.rodata  .rodata.* .srodata .srodata.*)
     *libdrivers__serial.a:uart_esp32.*(.rodata .rodata.* .srodata .srodata.*)
     *libzephyr.a:periph_ctrl.*(.rodata .rodata.* .srodata .srodata.*)
@@ -724,7 +736,9 @@ SECTIONS
 
     /* [mapping:esp_psram] */
     *libzephyr.a:esp_psram_impl_ap_oct.*(.rodata .rodata.* .srodata .srodata.*)
+#if !defined(CONFIG_ESP32S31_INIT_CODE_IN_FLASH)
     *libzephyr.a:esp_psram.*(.rodata .rodata.* .srodata .srodata.*)
+#endif
     *libzephyr.a:mspi_timing_config.*(.rodata .rodata.* .srodata .srodata.*)
     *libzephyr.a:mspi_timing_tuning.*(.rodata .rodata.* .srodata .srodata.*)
     *libzephyr.a:mspi_timing_by_dqs.*(.rodata .rodata.* .srodata .srodata.*)
@@ -747,8 +761,10 @@ SECTIONS
     *libzephyr.a:systimer.*(.rodata .rodata.* .srodata .srodata.*)
     *(.rodata.sar_periph_ctrl_power_enable)
     *(.rodata.GPIO_HOLD_MASK)
+#if !defined(CONFIG_ESP32S31_INIT_CODE_IN_FLASH)
     *libzephyr.a:pmu_init.*(.rodata .rodata.* .srodata .srodata.*)
     *libzephyr.a:pmu_param.*(.rodata .rodata.* .srodata .srodata.*)
+#endif
 
     /* [mapping:esp_system] */
     *libzephyr.a:reset_reason.*(.rodata .rodata.*)

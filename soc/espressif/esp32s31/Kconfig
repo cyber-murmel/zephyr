@@ -19,6 +19,26 @@ if SOC_SERIES_ESP32S31
 
 rsource "Kconfig.caps"
 
+config ESP32S31_INIT_CODE_IN_FLASH
+	bool "Run the PSRAM and PMU init code from flash"
+	help
+	  The linker script keeps the PSRAM driver's init (esp_psram.c) and the PMU init
+	  (pmu_init.c, pmu_param.c), with their read-only data, in IRAM and DRAM. They run once
+	  from SYS_INIT and from the clock control driver, after the loader has mapped the flash
+	  and with the cache on. Set this to run them from flash: 3.8 KB of the TCM's group 0
+	  with PSRAM. The PSRAM driver proper (esp_psram_impl_*, the MSPI timing tuning) and the
+	  PMU's sleep code stay in IRAM.
+
+config ESP32S31_LOG_CODE_IN_FLASH
+	bool "Run the logging code from flash"
+	help
+	  The linker script keeps Zephyr's logging core, its output formatter, the UART backend
+	  and the cbprintf engine, with their read-only data, in IRAM and DRAM, so that they run
+	  while the flash cache is off. Set this to run them from flash: 4.2 KB of the TCM's
+	  group 0. Only for an application that never erases or writes flash after boot, and
+	  never logs from an interrupt that can arrive in such a window: with the cache off
+	  the first fetch from flash stalls.
+
 config SOC_ESP32S31_REV_MIN_FULL
 	int
 	default 0 if SOC_ESP32S31_REV_0_0
