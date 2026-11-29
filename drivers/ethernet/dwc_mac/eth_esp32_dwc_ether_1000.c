@@ -388,7 +388,12 @@ int dwmac_platform_init(const struct device *dev)
 	struct dwmac_priv *p = dev->data;
 	int ret;
 
-	DWMAC_REG_WRITE(DWMAC_DMABMR, DWMAC_DMABMR_AAL | DWMAC_DMABMR_FB);
+	/*
+	 * Mixed bursts as in ESP-IDF (emac_hal_init_dma_default()), not fixed bursts: with FB set
+	 * and no BLEN bit in the AXI bus mode register the AXI master issues single beats only,
+	 * too slow for PSRAM, and every frame larger than the 256 byte S31 TX FIFO underflows.
+	 */
+	DWMAC_REG_WRITE(DWMAC_DMABMR, DWMAC_DMABMR_AAL | DWMAC_DMABMR_MB);
 
 	p->tx_descs = dwmac_tx_descs;
 	p->rx_descs = dwmac_rx_descs;
