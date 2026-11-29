@@ -238,7 +238,8 @@ config ETH_DWMAC_TX_IRQ_EVERY
 	help
 	  1 is an interrupt for each frame. A higher number reaps the frames in between with the
 	  interrupt after them (and a 1 ms timer for a last frame that has none), which costs less
-	  CPU at high frame rates. Frames of the stack stay queued up to that long.
+	  CPU at high frame rates. This applies to frames from dwmac_send_frames(); frames of the
+	  network stack always interrupt, so a sender waiting for its buffer is not held up.
 
 config ETH_DWMAC_TX_RAMFUNC
 	bool "Run the transmit and interrupt code from internal RAM"

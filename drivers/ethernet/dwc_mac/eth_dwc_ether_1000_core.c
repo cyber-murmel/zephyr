@@ -122,8 +122,8 @@ static __maybe_unused unsigned int net_pkt_get_nbfrags(struct net_pkt *pkt)
 #endif
 
 /*
- * Interrupt on completion for the frame being queued (called with the lock held): every frame, or
- * one in CONFIG_ETH_DWMAC_TX_IRQ_EVERY. Frames in between are reaped by the next interrupt or by
+ * Interrupt on completion for a frame queued by dwmac_send_frames() (called with the lock held):
+ * every frame, or one in CONFIG_ETH_DWMAC_TX_IRQ_EVERY. Frames in between are reaped by the next interrupt or by
  * the 1 ms reap timer; a send does not reap, so the ring must be larger than the interval.
  */
 BUILD_ASSERT(CONFIG_ETH_DWMAC_TX_IRQ_EVERY < CONFIG_DWMAC_NB_TX_DESCS,
@@ -176,7 +176,11 @@ static DWMAC_TX_FUNC int dwmac_send(const struct device *dev, struct net_pkt *pk
 	 * beside dwmac_send_frames() and the reaping.
 	 */
 	K_SPINLOCK(&p->spinlock) {
-		flags_default = TDES0_FLAGS_CSUM | dwmac_tx_ic(p);
+		/*
+		 * Frames of the stack always interrupt: the stack may wait for its buffer to come
+		 * back, which would otherwise take up to the reap timer.
+		 */
+		flags_default = TDES0_FLAGS_CSUM | TDES0_IC;
 		first_d_idx = p->tx_desc_head;
 		d_idx = first_d_idx;
 		des0_flags = flags_default;
