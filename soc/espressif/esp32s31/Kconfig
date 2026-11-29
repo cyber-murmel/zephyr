@@ -31,13 +31,19 @@ config ESP32S31_INIT_CODE_IN_FLASH
 
 config ESP32S31_LOG_CODE_IN_FLASH
 	bool "Run the logging code from flash"
+	depends on !SETTINGS && !NVS && !ZMS && !FCB && !FILE_SYSTEM && !STREAM_FLASH
+	depends on !IMG_MANAGER && !BOOTLOADER_MCUBOOT && !FLASH_SHELL
+	depends on !DEBUG_COREDUMP_BACKEND_FLASH_PARTITION && !MCUMGR_GRP_IMG && !MCUMGR_GRP_FS
+	depends on !USB_DFU_CLASS && !DISK_DRIVER_FLASH
 	help
 	  The linker script keeps Zephyr's logging core, its output formatter, the UART backend
 	  and the cbprintf engine, with their read-only data, in IRAM and DRAM, so that they run
 	  while the flash cache is off. Set this to run them from flash: 4.2 KB of the TCM's
-	  group 0. Only for an application that never erases or writes flash after boot, and
-	  never logs from an interrupt that can arrive in such a window: with the cache off
-	  the first fetch from flash stalls.
+	  group 0. Only for an application that never uses the flash driver after boot (reads
+	  also turn the cache off): with the cache off, a log call from another core or from an
+	  interrupt stalls on its first fetch from flash. The dependencies list the subsystems
+	  known to use the flash driver; an application's own flash calls are its own to rule
+	  out.
 
 config SOC_ESP32S31_REV_MIN_FULL
 	int
