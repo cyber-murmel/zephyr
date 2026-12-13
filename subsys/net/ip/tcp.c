@@ -1125,9 +1125,21 @@ static int tcp_conn_close(struct tcp *conn, int status)
 
 		conn->in_connect = false;
 		k_sem_give(&conn->connect_sem);
-	} else if (conn->context->recv_cb) {
-		conn->context->recv_cb(conn->context, NULL, NULL, NULL,
-				       status, conn->recv_user_data);
+	} else {
+		net_context_recv_cb_t recv_cb;
+
+		/* net_context_put() and net_context_recv() can clear recv_cb at any
+		 * time, so read it once and call the copy. Do not take the context
+		 * lock for that: net_context_put() takes it before conn->lock, which
+		 * some callers hold here.
+		 */
+		recv_cb = conn->context->recv_cb;
+		compiler_barrier();
+
+		if (recv_cb != NULL) {
+			recv_cb(conn->context, NULL, NULL, NULL, status,
+				conn->recv_user_data);
+		}
 	}
 
 	k_sem_give(&conn->tx_sem);
