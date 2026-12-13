@@ -1173,10 +1173,6 @@ static bool tcp_options_check(struct tcp_options *recv_options,
 
 	NET_DBG("len=%zd", len);
 
-	recv_options->mss_found = false;
-	recv_options->wnd_found = false;
-	recv_options->sack_perm_found = false;
-
 	for ( ; options && len >= 1; options += opt_len, len -= opt_len) {
 		opt = options[0];
 
@@ -3215,6 +3211,16 @@ static enum net_verdict tcp_in(struct tcp *conn, struct net_pkt *pkt,
 		}
 
 		goto out;
+	}
+
+	if ((fl & SYN) != 0) {
+		/* Only a SYN carries the MSS, window scale and SACK permitted options: later
+		 * segments (timestamps, SACK blocks) must not forget what the handshake
+		 * negotiated.
+		 */
+		conn->recv_options.mss_found = false;
+		conn->recv_options.wnd_found = false;
+		conn->recv_options.sack_perm_found = false;
 	}
 
 	if (tcp_options_len && !tcp_options_check(&conn->recv_options, pkt,
