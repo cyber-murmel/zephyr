@@ -3971,6 +3971,7 @@ enum net_verdict net_context_packet_received(struct net_conn *conn,
 {
 	struct net_context *context = find_context(conn);
 	enum net_verdict verdict = NET_DROP;
+	net_context_recv_cb_t recv_cb;
 
 	NET_ASSERT(context);
 	NET_ASSERT(net_pkt_iface(pkt));
@@ -3994,7 +3995,11 @@ enum net_verdict net_context_packet_received(struct net_conn *conn,
 	}
 #endif /* CONFIG_NET_UDP_OPTIONS_DPLPMTUD */
 
-	if (!context->recv_cb) {
+	/* net_context_put() and net_context_recv() clear recv_cb under the
+	 * context lock, so use a copy taken under the lock for the call.
+	 */
+	recv_cb = context->recv_cb;
+	if (recv_cb == NULL) {
 		goto unlock;
 	}
 
@@ -4009,7 +4014,7 @@ enum net_verdict net_context_packet_received(struct net_conn *conn,
 
 	k_mutex_unlock(&context->lock);
 
-	context->recv_cb(context, pkt, ip_hdr, proto_hdr, 0, user_data);
+	recv_cb(context, pkt, ip_hdr, proto_hdr, 0, user_data);
 
 	verdict = NET_OK;
 
@@ -4115,22 +4120,28 @@ static enum net_verdict net_context_raw_packet_received(
 					void *user_data)
 {
 	struct net_context *context = find_context(conn);
+	net_context_recv_cb_t recv_cb;
 
 	NET_ASSERT(context);
 	NET_ASSERT(net_pkt_iface(pkt));
 
 	/* If there is no callback registered, then we can only drop
-	 * the packet.
+	 * the packet. net_context_put() and net_context_recv() can clear
+	 * recv_cb at any time, so read it once and call the copy. Do not
+	 * take the context lock for that: raw sockets get here with the
+	 * connection lock held.
 	 */
+	recv_cb = context->recv_cb;
+	compiler_barrier();
 
-	if (!context->recv_cb) {
+	if (recv_cb == NULL) {
 		return NET_DROP;
 	}
 
 	net_context_set_iface(context, net_pkt_iface(pkt));
 	net_pkt_set_context(pkt, context);
 
-	context->recv_cb(context, pkt, ip_hdr, proto_hdr, 0, user_data);
+	recv_cb(context, pkt, ip_hdr, proto_hdr, 0, user_data);
 
 #if defined(CONFIG_NET_CONTEXT_SYNC_RECV)
 	k_sem_give(&context->recv_data_wait);

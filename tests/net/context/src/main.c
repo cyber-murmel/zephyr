@@ -962,6 +962,107 @@ ZTEST(net_context, test_net_ctx_recv_v4_timeout_forever)
 	net_ctx_put();
 }
 
+/* Regression test for net_context_packet_received() reading recv_cb twice:
+ * once under the context lock for the NULL check and once after the unlock
+ * for the call. The receive path gives recv_data_wait while it holds the lock.
+ * A thread of higher priority than the RX thread waits on that semaphore, so
+ * it runs inside the locked section, blocks on the lock and clears recv_cb
+ * as soon as the RX thread unlocks. With a second read of recv_cb the RX
+ * thread would then call NULL.
+ */
+#define RACE_PUT 0
+#define RACE_RECV_NULL 1
+
+static atomic_t race_recv_cb_count;
+static struct k_thread race_thread_data;
+static K_THREAD_STACK_DEFINE(race_thread_stack, STACKSIZE);
+
+static void race_recv_cb(struct net_context *context,
+			 struct net_pkt *pkt,
+			 union net_ip_header *ip_hdr,
+			 union net_proto_header *proto_hdr,
+			 int status,
+			 void *user_data)
+{
+	atomic_inc(&race_recv_cb_count);
+	net_pkt_unref(pkt);
+	k_sem_give(&wait_data);
+}
+
+static void race_thread(void *p1, void *p2, void *p3)
+{
+	int mode = POINTER_TO_INT(p1);
+	int ret;
+
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	/* Woken by net_context_packet_received() with context->lock held. */
+	k_sem_take(&udp_v4_ctx->recv_data_wait, K_FOREVER);
+
+	if (mode == RACE_PUT) {
+		ret = net_context_put(udp_v4_ctx);
+	} else {
+		ret = net_context_recv(udp_v4_ctx, NULL, K_NO_WAIT, NULL);
+	}
+
+	if (ret != 0) {
+		cb_failure = true;
+	}
+}
+
+static void test_net_ctx_recv_cb_cleared_in_rx(int mode)
+{
+	int ret;
+
+	cb_failure = false;
+	atomic_set(&race_recv_cb_count, 0);
+
+	net_ctx_create();
+	net_ctx_setups_order_dependent();
+
+	ret = net_context_recv(udp_v4_ctx, race_recv_cb, K_NO_WAIT,
+			       INT_TO_POINTER(NET_AF_INET));
+	zassert_equal(ret, 0, "Context recv IPv4 UDP test failed");
+
+	/* The semaphore starts with a count of one, so empty it. */
+	k_sem_reset(&udp_v4_ctx->recv_data_wait);
+
+	k_thread_create(&race_thread_data, race_thread_stack, STACKSIZE,
+			race_thread, INT_TO_POINTER(mode), NULL, NULL,
+			K_HIGHEST_APPLICATION_THREAD_PRIO, 0, K_NO_WAIT);
+
+	net_ctx_sendto_v4();
+
+	zassert_equal(k_sem_take(&wait_data, WAIT_TIME), 0,
+		      "The receive callback was not called");
+	zassert_equal(k_thread_join(&race_thread_data, WAIT_TIME), 0,
+		      "The racing thread did not finish");
+	zassert_false(cb_failure, "The racing thread failed");
+	zassert_equal(atomic_get(&race_recv_cb_count), 1,
+		      "The receive callback must run exactly once");
+
+	if (mode == RACE_PUT) {
+		/* The racing thread released udp_v4_ctx. */
+		zassert_equal(net_context_put(udp_v6_ctx), 0,
+			      "Context put IPv6 UDP test failed.");
+		zassert_equal(net_context_put(mcast_v6_ctx), 0,
+			      "Context put IPv6 mcast test failed");
+	} else {
+		net_ctx_put();
+	}
+}
+
+ZTEST(net_context, test_net_ctx_recv_cb_put_in_rx)
+{
+	test_net_ctx_recv_cb_cleared_in_rx(RACE_PUT);
+}
+
+ZTEST(net_context, test_net_ctx_recv_cb_cleared_in_rx)
+{
+	test_net_ctx_recv_cb_cleared_in_rx(RACE_RECV_NULL);
+}
+
 struct net_context_test {
 	uint8_t mac_addr[sizeof(struct net_eth_addr)];
 	struct net_linkaddr ll_addr;
