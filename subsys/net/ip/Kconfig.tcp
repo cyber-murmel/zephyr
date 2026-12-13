@@ -152,6 +152,15 @@ config NET_TCP_SACK
 	  Disable to stop offering SACK, for example when chasing an
 	  interoperability problem.
 
+config NET_TCP_EXT_TX
+	bool "External transmitter for established TCP connections"
+	help
+	  Let the owner of an established connection send the data segments
+	  itself (see zephyr/net/tcp_ext_tx.h). The stack forwards
+	  acknowledgments to the owner and sends its own segments (ACK, RST,
+	  probes) at the owner's sequence number. Without an attached owner
+	  the stack behaves as without this option.
+
 config NET_TCP_ACK_DELAY
 	int "TCP delayed ACK timeout (in ms)"
 	default 100

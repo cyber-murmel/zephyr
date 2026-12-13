@@ -323,6 +323,10 @@ struct tcp { /* TCP connection */
 	uint8_t dup_ack_cnt;
 #endif
 	uint8_t zwp_retries;
+#if defined(CONFIG_NET_TCP_EXT_TX)
+	/* External transmitter, NULL when the stack sends. Under conn->lock. */
+	struct net_tcp_ext *ext;
+#endif
 	bool in_connect : 1;
 	bool in_close : 1;
 #if defined(CONFIG_NET_TCP_KEEPALIVE)

@@ -21,6 +21,7 @@ LOG_MODULE_REGISTER(net_tcp, CONFIG_NET_TCP_LOG_LEVEL);
 #include <zephyr/net/net_pkt.h>
 #include <zephyr/net/net_context.h>
 #include <zephyr/net/udp.h>
+#include <zephyr/net/tcp_ext_tx.h>
 #include "ipv4.h"
 #include "ipv6.h"
 #include "connection.h"
@@ -139,6 +140,91 @@ static inline bool tcp_sack_supported(void)
 {
 	return IS_ENABLED(CONFIG_NET_TCP_SACK);
 }
+
+#if defined(CONFIG_NET_TCP_EXT_TX)
+static inline bool tcp_ext_attached(struct tcp *conn)
+{
+	return conn->ext != NULL;
+}
+
+/* Sequence number the next segment of ours starts at. */
+static inline uint32_t tcp_snd_nxt(struct tcp *conn)
+{
+	struct net_tcp_ext *ext = conn->ext;
+
+	if (ext != NULL) {
+		return (uint32_t)atomic_get(&ext->snd_nxt);
+	}
+
+	return conn->seq + conn->unacked_len;
+}
+
+/* Detach the owner for good, conn->lock held. The stack continues at the owner's snd_nxt. */
+static struct net_tcp_ext *tcp_ext_detach_locked(struct tcp *conn)
+{
+	struct net_tcp_ext *ext = conn->ext;
+
+	if (ext != NULL) {
+		conn->seq = (uint32_t)atomic_get(&ext->snd_nxt);
+		conn->unacked_len = 0;
+		conn->ext = NULL;
+	}
+
+	return ext;
+}
+
+/*
+ * Detach the owner because the connection closes (peer FIN, close()), conn->lock held. The
+ * owner is told first, so that it stops advancing snd_nxt before the stack reads it.
+ */
+static struct net_tcp_ext *tcp_ext_detach_closing(struct tcp *conn)
+{
+	struct net_tcp_ext *ext = conn->ext;
+
+	if (ext != NULL && ext->ops->detaching != NULL) {
+		ext->ops->detaching(ext->user);
+	}
+
+	return tcp_ext_detach_locked(conn);
+}
+
+/* Detach the owner of a closing connection, conn->lock held. */
+static struct net_tcp_ext *tcp_ext_take(struct tcp *conn)
+{
+	struct net_tcp_ext *ext = conn->ext;
+
+	conn->ext = NULL;
+
+	return ext;
+}
+
+/* Tell the owner it is gone. Call without conn->lock. */
+static void tcp_ext_notify_closed(struct net_tcp_ext *ext, int status)
+{
+	if (ext != NULL && ext->ops->closed != NULL) {
+		ext->ops->closed(ext->user, status);
+	}
+}
+
+/* Publish the receive state to the owner, conn->lock held. */
+static void tcp_ext_publish(struct tcp *conn)
+{
+	struct net_tcp_ext *ext = conn->ext;
+
+	if (ext != NULL) {
+		(void)atomic_set(&ext->rcv_nxt, conn->ack);
+		(void)atomic_set(&ext->rcv_wnd, conn->recv_win);
+	}
+}
+#else
+#define tcp_ext_attached(conn)         false
+#define tcp_snd_nxt(conn)              ((conn)->seq + (conn)->unacked_len)
+#define tcp_ext_take(conn)             NULL
+#define tcp_ext_detach_locked(conn)    NULL
+#define tcp_ext_detach_closing(conn)   NULL
+#define tcp_ext_notify_closed(ext, st) ((void)(ext))
+#define tcp_ext_publish(conn)          ((void)0)
+#endif /* CONFIG_NET_TCP_EXT_TX */
 
 /*
  * One SACK block, when out of order data is held. The queue keeps a single
@@ -1019,10 +1105,15 @@ static int tcp_conn_close(struct tcp *conn, int status)
 #if CONFIG_NET_TCP_LOG_LEVEL >= LOG_LEVEL_DBG
 	NET_DBG("[%p] closed by TCP stack (%s():%d)", conn, caller, line);
 #endif
+	struct net_tcp_ext *ext;
+
 	k_mutex_lock(&conn->lock, K_FOREVER);
 	conn_state(conn, TCP_CLOSED);
 	keep_alive_timer_stop(conn);
+	ext = tcp_ext_take(conn);
 	k_mutex_unlock(&conn->lock);
+
+	tcp_ext_notify_closed(ext, status);
 
 	if (conn->in_connect) {
 		if (conn->connect_cb) {
@@ -1304,6 +1395,7 @@ static int tcp_update_recv_wnd(struct tcp *conn, int32_t delta)
 	short_win_before = tcp_short_window(conn);
 
 	conn->recv_win = new_win;
+	tcp_ext_publish(conn);
 
 	short_win_after = tcp_short_window(conn);
 
@@ -1817,7 +1909,7 @@ out:
 
 static void tcp_out(struct tcp *conn, uint8_t flags)
 {
-	(void)tcp_out_ext(conn, flags, 0 /* no data */, conn->seq + conn->unacked_len);
+	(void)tcp_out_ext(conn, flags, 0 /* no data */, tcp_snd_nxt(conn));
 }
 
 static int tcp_pkt_pull(struct net_pkt *pkt, size_t len, size_t total)
@@ -2311,7 +2403,12 @@ static void tcp_send_keepalive_probe(struct k_work *work)
 	k_work_reschedule_for_queue(&tcp_work_q, &conn->keepalive_timer,
 				    K_SECONDS(conn->keep_intvl));
 
-	(void)tcp_out_ext(conn, ACK, 0, conn->seq + conn->unacked_len - 1);
+	/* The owner's snd_nxt is read under the lock, the state may have changed meanwhile. */
+	k_mutex_lock(&conn->lock, K_FOREVER);
+	if (conn->state == TCP_ESTABLISHED) {
+		(void)tcp_out_ext(conn, ACK, 0, tcp_snd_nxt(conn) - 1);
+	}
+	k_mutex_unlock(&conn->lock);
 }
 #endif /* CONFIG_NET_TCP_KEEPALIVE */
 
@@ -2322,7 +2419,13 @@ static void tcp_send_zwp(struct k_work *work)
 
 	k_mutex_lock(&conn->lock, K_FOREVER);
 
-	(void)tcp_out_ext(conn, ACK, 0, conn->seq + conn->unacked_len - 1);
+	if (tcp_ext_attached(conn)) {
+		/* The owner does its own window probing, do not re-arm. */
+		k_mutex_unlock(&conn->lock);
+		return;
+	}
+
+	(void)tcp_out_ext(conn, ACK, 0, tcp_snd_nxt(conn) - 1);
 
 	tcp_derive_rto(conn);
 
@@ -3128,6 +3231,84 @@ static void tcp_check_sock_options(struct tcp *conn)
 }
 
 /* TCP state machine, everything happens here */
+#if defined(CONFIG_NET_TCP_EXT_TX)
+/* Is the acknowledgment inside [snd_una - 65535, snd_nxt] of the external transmitter
+ * (RFC 5961 section 5.2)? The lower bound is loose on purpose: an acknowledgment that
+ * the owner has already consumed through a faster path may still arrive here.
+ */
+static bool tcp_ext_ack_acceptable(struct tcp *conn, uint32_t ack)
+{
+	uint32_t una = (uint32_t)atomic_get(&conn->ext->snd_una);
+	uint32_t nxt = (uint32_t)atomic_get(&conn->ext->snd_nxt);
+
+	return net_tcp_seq_cmp(ack, una - UINT16_MAX) >= 0 && net_tcp_seq_cmp(ack, nxt) <= 0;
+}
+
+/* Collect the SACK blocks of the segment, tcp_options_check() does not keep them. */
+static uint8_t tcp_ext_sack_get(struct net_pkt *pkt, size_t opts_len,
+				uint32_t blocks[][2], uint8_t max_blocks)
+{
+	uint8_t buf[40];
+	uint8_t *opt = tcp_options_get(pkt, opts_len, buf, sizeof(buf));
+	size_t len = MIN(opts_len, sizeof(buf));
+	uint8_t n = 0;
+
+	while (opt != NULL && len >= 1) {
+		uint8_t kind = opt[0];
+		uint8_t olen;
+
+		if (kind == NET_TCP_END_OPT) {
+			break;
+		}
+
+		if (kind == NET_TCP_NOP_OPT) {
+			opt++;
+			len--;
+			continue;
+		}
+
+		olen = len >= 2 ? opt[1] : 0;
+		if (olen < 2 || olen > len) {
+			break;
+		}
+
+		if (kind == NET_TCP_SACK_OPT) {
+			for (int i = 2; i + NET_TCP_SACK_BLOCK_SIZE <= olen && n < max_blocks;
+			     i += NET_TCP_SACK_BLOCK_SIZE) {
+				blocks[n][0] = net_ntohl(UNALIGNED_GET((uint32_t *)(opt + i)));
+				blocks[n][1] = net_ntohl(UNALIGNED_GET((uint32_t *)(opt + i + 4)));
+				n++;
+			}
+		}
+
+		opt += olen;
+		len -= olen;
+	}
+
+	return n;
+}
+
+static void tcp_ext_forward_ack(struct tcp *conn, struct net_pkt *pkt, struct tcphdr *th,
+				size_t len, size_t opts_len)
+{
+	struct net_tcp_ext_ack a = {
+		.seq = th_seq(th),
+		.ack = th_ack(th),
+		.win = net_ntohs(th_win(th)),
+		.len = (uint16_t)MIN(len, UINT16_MAX),
+		.flags = th_flags(th),
+	};
+
+	if (opts_len > 0 && conn->sack_perm) {
+		a.nsack = tcp_ext_sack_get(pkt, opts_len, a.sack, NET_TCP_EXT_MAX_SACK);
+	}
+
+	if (conn->ext->ops->ack != NULL) {
+		conn->ext->ops->ack(conn->ext->user, &a);
+	}
+}
+#endif /* CONFIG_NET_TCP_EXT_TX */
+
 static enum net_verdict tcp_in(struct tcp *conn, struct net_pkt *pkt,
 			       struct tcphdr *th)
 {
@@ -3143,6 +3324,7 @@ static enum net_verdict tcp_in(struct tcp *conn, struct net_pkt *pkt,
 	int ret;
 	int close_status = 0;
 	enum net_verdict verdict = NET_DROP;
+	struct net_tcp_ext *ext_closed = NULL;
 
 	if (conn == NULL || pkt == NULL || th == NULL) {
 		NET_ERR("Invalid parameters");
@@ -3271,8 +3453,20 @@ static enum net_verdict tcp_in(struct tcp *conn, struct net_pkt *pkt,
 			snduna -= 1;
 		}
 
-		if (net_tcp_seq_cmp(th_ack(th), snduna) < 0 ||
-		    net_tcp_seq_cmp(th_ack(th), conn->seq + conn->send_data_total) > 0) {
+		bool ack_bad;
+
+#if defined(CONFIG_NET_TCP_EXT_TX)
+		if (tcp_ext_attached(conn)) {
+			ack_bad = !tcp_ext_ack_acceptable(conn, th_ack(th));
+		} else
+#endif
+		{
+			ack_bad = net_tcp_seq_cmp(th_ack(th), snduna) < 0 ||
+				  net_tcp_seq_cmp(th_ack(th),
+						  conn->seq + conn->send_data_total) > 0;
+		}
+
+		if (ack_bad) {
 			net_stats_update_tcp_seg_ackerr(net_pkt_iface(pkt));
 			net_stats_update_tcp_seg_drop(net_pkt_iface(pkt));
 			tcp_out(conn, ACK);
@@ -3282,27 +3476,31 @@ static enum net_verdict tcp_in(struct tcp *conn, struct net_pkt *pkt,
 	}
 
 	/* Both the seqnum and the acknum are valid, then do processing. */
-	conn->send_win = net_ntohs(th_win(th));
-	if (conn->send_win > conn->send_win_max) {
-		NET_DBG("[%p] Lowering send window from %u to %u",
-			conn, conn->send_win, conn->send_win_max);
-		conn->send_win = conn->send_win_max;
-	}
-
-	if (conn->send_win == 0) {
-		if (!k_work_delayable_is_pending(&conn->persist_timer)) {
-			conn->zwp_retries = 0;
-			(void)k_work_reschedule_for_queue(&tcp_work_q, &conn->persist_timer,
-							  K_MSEC(TCP_RTO_MS));
+	/* An attached owner tracks the peer window itself (ops->ack). */
+	if (!tcp_ext_attached(conn)) {
+		conn->send_win = net_ntohs(th_win(th));
+		if (conn->send_win > conn->send_win_max) {
+			NET_DBG("[%p] Lowering send window from %u to %u",
+				conn, conn->send_win, conn->send_win_max);
+			conn->send_win = conn->send_win_max;
 		}
-	} else {
-		(void)k_work_cancel_delayable(&conn->persist_timer);
-	}
 
-	if (tcp_window_full(conn)) {
-		(void)k_sem_take(&conn->tx_sem, K_NO_WAIT);
-	} else {
-		k_sem_give(&conn->tx_sem);
+		if (conn->send_win == 0) {
+			if (!k_work_delayable_is_pending(&conn->persist_timer)) {
+				conn->zwp_retries = 0;
+				(void)k_work_reschedule_for_queue(&tcp_work_q,
+								  &conn->persist_timer,
+								  K_MSEC(TCP_RTO_MS));
+			}
+		} else {
+			(void)k_work_cancel_delayable(&conn->persist_timer);
+		}
+
+		if (tcp_window_full(conn)) {
+			(void)k_sem_take(&conn->tx_sem, K_NO_WAIT);
+		} else {
+			k_sem_give(&conn->tx_sem);
+		}
 	}
 
 	switch (conn->state) {
@@ -3486,8 +3684,14 @@ static enum net_verdict tcp_in(struct tcp *conn, struct net_pkt *pkt,
 		 */
 		keep_alive_timer_restart(conn);
 
+#if defined(CONFIG_NET_TCP_EXT_TX)
+		if (tcp_ext_attached(conn)) {
+			tcp_ext_forward_ack(conn, pkt, th, len, tcp_options_len);
+		}
+#endif
+
 #ifdef CONFIG_NET_TCP_FAST_RETRANSMIT
-		if (net_tcp_seq_cmp(th_ack(th), conn->seq) == 0) {
+		if (!tcp_ext_attached(conn) && net_tcp_seq_cmp(th_ack(th), conn->seq) == 0) {
 			/* Only if there is pending data, increment the duplicate ack count */
 			if (conn->send_data_total > 0) {
 				/* There could be also payload, only without payload account them */
@@ -3528,7 +3732,7 @@ static enum net_verdict tcp_in(struct tcp *conn, struct net_pkt *pkt,
 			   "conn: %p, Missing a subscription "
 				"of the send_data queue timer", conn);
 
-		if (net_tcp_seq_cmp(th_ack(th), conn->seq) > 0) {
+		if (!tcp_ext_attached(conn) && net_tcp_seq_cmp(th_ack(th), conn->seq) > 0) {
 			uint32_t len_acked = th_ack(th) - conn->seq;
 
 			NET_DBG("[%p] len_acked=%u", conn, len_acked);
@@ -3672,20 +3876,28 @@ data_recv:
 			verdict = NET_OK;
 		}
 
-		/* Check if there is any data left to retransmit possibly*/
-		if (conn->send_data_total == 0) {
-			k_work_cancel_delayable(&conn->send_data_timer);
-		}
+		if (!tcp_ext_attached(conn)) {
+			/* Check if there is any data left to retransmit possibly*/
+			if (conn->send_data_total == 0) {
+				k_work_cancel_delayable(&conn->send_data_timer);
+			}
 
-		/* A lot could have happened to the transmission window check the situation here */
-		if (tcp_window_full(conn)) {
-			(void)k_sem_take(&conn->tx_sem, K_NO_WAIT);
-		} else {
-			k_sem_give(&conn->tx_sem);
+			/* A lot could have happened to the transmission window check the
+			 * situation here
+			 */
+			if (tcp_window_full(conn)) {
+				(void)k_sem_take(&conn->tx_sem, K_NO_WAIT);
+			} else {
+				k_sem_give(&conn->tx_sem);
+			}
 		}
 
 		/* Finally, after all Data/ACK processing, check for FIN flag. */
 		if (fin) {
+			/* The peer is done: the owner's unacknowledged data is abandoned and
+			 * the FIN goes out at its snd_nxt.
+			 */
+			ext_closed = tcp_ext_detach_closing(conn);
 			keep_alive_timer_stop(conn);
 			conn_ack(conn, + 1);
 			tcp_out(conn, FIN | ACK);
@@ -3908,7 +4120,11 @@ out:
 	recv_user_data = conn->recv_user_data;
 	recv_data_fifo = &conn->recv_data;
 
+	tcp_ext_publish(conn);
+
 	k_mutex_unlock(&conn->lock);
+
+	tcp_ext_notify_closed(ext_closed, 0);
 
 	/* Pass all the received data stored in recv fifo to the application.
 	 * This is done like this so that we do not have any connection lock
@@ -3938,6 +4154,7 @@ out:
 int net_tcp_put(struct net_context *context, bool force_close)
 {
 	struct tcp *conn = context->tcp;
+	struct net_tcp_ext *ext_closed = NULL;
 	bool linger_abort = false;
 
 	if (!conn) {
@@ -3961,6 +4178,9 @@ int net_tcp_put(struct net_context *context, bool force_close)
 
 		return 0;
 	}
+
+	/* Closing: the owner's unacknowledged data is abandoned, FIN or RST follow its snd_nxt. */
+	ext_closed = tcp_ext_detach_closing(conn);
 
 #if defined(CONFIG_NET_CONTEXT_LINGER)
 	/* SO_LINGER with a zero timeout requests an abortive close: send a RST
@@ -4040,6 +4260,8 @@ int net_tcp_put(struct net_context *context, bool force_close)
 
 	k_mutex_unlock(&conn->lock);
 
+	tcp_ext_notify_closed(ext_closed, 0);
+
 	tcp_conn_unref(conn);
 
 	return 0;
@@ -4102,6 +4324,18 @@ int net_tcp_queue(struct net_context *context, const void *data, size_t len,
 	}
 
 	k_mutex_lock(&conn->lock, K_FOREVER);
+
+#if defined(CONFIG_NET_TCP_EXT_TX)
+	if (tcp_ext_attached(conn)) {
+		ret = conn->ext->ops->queue != NULL ?
+		      conn->ext->ops->queue(conn->ext->user, data, len, msg) : -EPIPE;
+		if (ret == -EAGAIN) {
+			/* Block the socket layer until net_tcp_ext_tx_ready(). */
+			k_sem_reset(&conn->tx_sem);
+		}
+		goto out;
+	}
+#endif
 
 	/* If there is no space to transmit, try at a later time.
 	 * The ZWP will make sure the window becomes available at
@@ -4180,6 +4414,139 @@ out:
 
 	return ret;
 }
+
+#if defined(CONFIG_NET_TCP_EXT_TX)
+static void tcp_ext_fill_addr(struct net_sockaddr_storage *dst, union tcp_endpoint *src)
+{
+	size_t len = src->sa.sa_family == NET_AF_INET6 ? sizeof(struct net_sockaddr_in6)
+						       : sizeof(struct net_sockaddr_in);
+
+	memset(dst, 0, sizeof(*dst));
+	memcpy(dst, src, len);
+}
+
+int net_tcp_ext_attach(struct net_context *context, struct net_tcp_ext *ext,
+		       struct net_tcp_ext_info *info)
+{
+	struct tcp *conn;
+	int ret = 0;
+
+	if (context == NULL || ext == NULL || ext->ops == NULL || info == NULL) {
+		return -EINVAL;
+	}
+
+	conn = context->tcp;
+	if (conn == NULL) {
+		return -ENOENT;
+	}
+
+	k_mutex_lock(&conn->lock, K_FOREVER);
+
+	if (conn->state != TCP_ESTABLISHED) {
+		ret = -ENOTCONN;
+	} else if (conn->ext != NULL) {
+		ret = -EALREADY;
+	} else if (conn->send_data_total != 0 || conn->unacked_len != 0) {
+		ret = -EBUSY;
+	} else {
+		(void)atomic_set(&ext->snd_una, conn->seq);
+		(void)atomic_set(&ext->snd_nxt, conn->seq);
+		conn->ext = ext;
+		tcp_ext_publish(conn);
+		/* Writable until the owner's queue op says otherwise. */
+		k_sem_give(&conn->tx_sem);
+
+		(void)k_work_cancel_delayable(&conn->send_data_timer);
+		(void)k_work_cancel_delayable(&conn->persist_timer);
+
+		info->iface = conn->iface;
+		tcp_ext_fill_addr(&info->local, &conn->src);
+		tcp_ext_fill_addr(&info->remote, &conn->dst);
+		info->iss = conn->isn;
+		info->mss = conn_mss(conn);
+		info->peer_win = conn->send_win;
+		info->sack_perm = conn->sack_perm;
+	}
+
+	k_mutex_unlock(&conn->lock);
+
+	return ret;
+}
+
+int net_tcp_ext_detach(struct net_context *context, uint16_t peer_win)
+{
+	struct tcp *conn = context != NULL ? context->tcp : NULL;
+	int ret = 0;
+
+	if (conn == NULL) {
+		return -ENOENT;
+	}
+
+	k_mutex_lock(&conn->lock, K_FOREVER);
+
+	if (conn->ext == NULL) {
+		ret = -ENOENT;
+	} else if (atomic_get(&conn->ext->snd_una) != atomic_get(&conn->ext->snd_nxt)) {
+		ret = -EBUSY;
+	} else {
+		(void)tcp_ext_detach_locked(conn);
+		conn->send_win = MIN(peer_win, conn->send_win_max);
+
+		if (conn->send_win == 0) {
+			conn->zwp_retries = 0;
+			(void)k_work_reschedule_for_queue(&tcp_work_q, &conn->persist_timer,
+							  K_MSEC(TCP_RTO_MS));
+		} else {
+			k_sem_give(&conn->tx_sem);
+		}
+	}
+
+	k_mutex_unlock(&conn->lock);
+
+	return ret;
+}
+
+void net_tcp_ext_tx_ready(struct net_context *context)
+{
+	struct tcp *conn = context != NULL ? context->tcp : NULL;
+
+	if (conn == NULL) {
+		return;
+	}
+
+	/* The lock orders this after the reset done by net_tcp_queue() for -EAGAIN. */
+	k_mutex_lock(&conn->lock, K_FOREVER);
+	k_sem_give(&conn->tx_sem);
+	k_mutex_unlock(&conn->lock);
+}
+
+int net_tcp_ext_abort(struct net_context *context, int status)
+{
+	struct tcp *conn = context != NULL ? context->tcp : NULL;
+
+	if (conn == NULL) {
+		return -ENOENT;
+	}
+
+	k_mutex_lock(&conn->lock, K_FOREVER);
+
+	if (conn->ext == NULL) {
+		k_mutex_unlock(&conn->lock);
+		return -ENOENT;
+	}
+
+	/* The RST carries the owner's snd_nxt, detach afterwards. */
+	tcp_out(conn, RST);
+	(void)tcp_ext_detach_locked(conn);
+	keep_alive_timer_stop(conn);
+
+	k_mutex_unlock(&conn->lock);
+
+	(void)tcp_conn_close(conn, status);
+
+	return 0;
+}
+#endif /* CONFIG_NET_TCP_EXT_TX */
 
 /* net context is about to send out queued data - inform caller only */
 int net_tcp_send_data(struct net_context *context, net_context_send_cb_t cb,
