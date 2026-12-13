@@ -391,7 +391,7 @@ int dwmac_platform_init(const struct device *dev)
 	/*
 	 * Mixed bursts as in ESP-IDF (emac_hal_init_dma_default()), not fixed bursts: with FB set
 	 * and no BLEN bit in the AXI bus mode register the AXI master issues single beats only,
-	 * too slow for PSRAM, and every frame larger than the 256 byte S31 TX FIFO underflows.
+	 * too slow for PSRAM, and a frame underflows the TX FIFO.
 	 */
 	DWMAC_REG_WRITE(DWMAC_DMABMR, DWMAC_DMABMR_AAL | DWMAC_DMABMR_MB);
 
@@ -400,8 +400,9 @@ int dwmac_platform_init(const struct device *dev)
 
 #if defined(CONFIG_SOC_SERIES_ESP32P4) || defined(CONFIG_SOC_SERIES_ESP32S31)
 	/*
-	 * Deactivates store and forward mode for rx and tx (the S31's FIFOs are smaller than a
-	 * frame, so no TX checksum offload either, see ETH_DWC_ETHER_TX_HW_CHECKSUM).
+	 * Deactivates store and forward mode for rx and tx: the TX threshold below starts a frame
+	 * early. The S31's TX FIFO takes a whole 1442 B frame (store and forward works there,
+	 * measured), so the TX checksum offload of ETH_DWC_ETHER_TX_HW_CHECKSUM is possible.
 	 */
 	/* Enable OSF (Operate on Second Frame) to improve performance */
 	DWMAC_REG_WRITE(DWMAC_DMAOMR,
