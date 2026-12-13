@@ -244,6 +244,15 @@ static DWMAC_TX_FUNC int dwmac_send(const struct device *dev, struct net_pkt *pk
 }
 
 #if defined(CONFIG_ETH_DWMAC_TX_FAST)
+/* Write the frame's buffers back from the data cache for the MAC's DMA: b2 not if b2_flushed. */
+static ALWAYS_INLINE void dwmac_tx_frame_writeback(const struct dwmac_tx_frame *frame)
+{
+	sys_cache_data_flush_range((void *)frame->b1, frame->l1);
+	if (frame->l2 != 0U && !frame->b2_flushed) {
+		sys_cache_data_flush_range((void *)frame->b2, frame->l2);
+	}
+}
+
 /*
  * Frames made by the caller in one or two DMA buffers, one descriptor each, no net_pkt. A frame
  * the ring has no descriptor for ends the batch. One poll demand for the whole batch.
@@ -266,7 +275,7 @@ DWMAC_TX_FUNC int dwmac_send_frames(const struct device *dev, const struct dwmac
 		for (unsigned int k = 0; k < got; k++) {
 			struct dwmac_dma_desc *d = &p->tx_descs[d_idx];
 
-			sys_cache_data_flush_range((void *)f[k].b1, f[k].l1);
+			dwmac_tx_frame_writeback(&f[k]);
 			d->des0 = TDES0_FLAGS_CSUM | dwmac_tx_ic(p) | TDES0_FS | TDES0_LS |
 				  (d_idx == NB_TX_DESCS - 1 ? TDES0_TER : 0U);
 			if (f[k].stamp != NULL) {
@@ -276,7 +285,6 @@ DWMAC_TX_FUNC int dwmac_send_frames(const struct device *dev, const struct dwmac
 			d->des1 = FIELD_PREP(TDES1_TBS1, f[k].l1);
 			d->des2 = phys_lo32((void *)f[k].b1);
 			if (f[k].l2 != 0U) {
-				sys_cache_data_flush_range((void *)f[k].b2, f[k].l2);
 				d->des1 |= FIELD_PREP(TDES1_TBS2, f[k].l2);
 				d->des3 = phys_lo32((void *)f[k].b2);
 			}

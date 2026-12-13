@@ -51,10 +51,16 @@ struct dwmac_tx_frame {
 	 * struct must stay valid until done runs.
 	 */
 	struct dwmac_tx_stamp *stamp;
+	/**
+	 * The caller has written back (sys_cache_data_flush_range()) b2's cache lines already and has
+	 * not touched them since: the driver skips its own flush of b2. False (the default) flushes.
+	 */
+	bool b2_flushed;
 };
 
 /**
- * Queue frames without waiting. The buffers are not cached-flushed beyond what the platform does.
+ * Queue frames without waiting. The buffers are written back from the data cache here (b2 not if
+ * b2_flushed is set).
  *
  * @return how many frames of the array were taken (0 when the ring is full), in order.
  */
