@@ -1737,7 +1737,11 @@ struct http_resource_detail *get_resource_detail(const struct http_service_desc 
 		}
 	}
 
-	if (service->res_fallback != NULL) {
+	/* The fallback follows the same type rule as the other resources: the caller casts the
+	 * detail to the WebSocket type if, and only if, the request is a WebSocket upgrade.
+	 */
+	if (service->res_fallback != NULL &&
+	    (service->res_fallback->type == HTTP_RESOURCE_TYPE_WEBSOCKET) == is_websocket) {
 		*path_len = path_len_without_query(path);
 		return service->res_fallback;
 	}

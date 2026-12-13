@@ -3564,6 +3564,48 @@ static void http_server_tests_before(void *fixture)
 	}
 }
 
+/* The fallback resource follows the type rule of the other resources: a WebSocket request never
+ * gets a fallback that is not a WebSocket, and a plain request never gets a WebSocket one.
+ */
+ZTEST(server_function_tests_no_init, test_fallback_follows_the_resource_type_rule)
+{
+	static struct http_resource_desc no_resources[1];
+	static struct http_resource_detail_static_fs fs_fallback = {
+		.common = {
+			.type = HTTP_RESOURCE_TYPE_STATIC_FS,
+			.bitmask_of_supported_http_methods = BIT(HTTP_GET),
+		},
+	};
+	static struct http_resource_detail_websocket ws_fallback = {
+		.common = {
+			.type = HTTP_RESOURCE_TYPE_WEBSOCKET,
+			.bitmask_of_supported_http_methods = BIT(HTTP_GET),
+		},
+	};
+	struct http_service_desc service = {
+		.res_begin = no_resources,
+		.res_end = no_resources,
+	};
+	int path_len = 0;
+
+	service.res_fallback = &fs_fallback.common;
+	zassert_equal(get_resource_detail(&service, "/nothing", &path_len, false),
+		      &fs_fallback.common,
+		      "a plain request gets the file fallback");
+	zassert_is_null(get_resource_detail(&service, "/nothing", &path_len, true),
+			"a WebSocket request gets no file fallback");
+
+	service.res_fallback = &ws_fallback.common;
+	zassert_is_null(get_resource_detail(&service, "/nothing", &path_len, false),
+			"a plain request gets no WebSocket fallback");
+	zassert_equal(get_resource_detail(&service, "/nothing", &path_len, true),
+		      &ws_fallback.common,
+		      "a WebSocket request gets the WebSocket fallback");
+
+	service.res_fallback = NULL;
+	zassert_is_null(get_resource_detail(&service, "/nothing", &path_len, true), "no fallback");
+}
+
 static void http_server_tests_after(void *fixture)
 {
 	ARG_UNUSED(fixture);
