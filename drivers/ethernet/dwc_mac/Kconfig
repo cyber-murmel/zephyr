@@ -67,11 +67,17 @@ config ETH_ESP32_DWC_TX_THRESHOLD
 	int "ESP32-P4/S31 transmit start threshold (DMAOMR TTC code, 0..7)"
 	depends on ETH_ESP32_DWC_ETHER_1000 && (SOC_SERIES_ESP32P4 || SOC_SERIES_ESP32S31)
 	range 0 7
+	default 3 if SOC_SERIES_ESP32S31
 	default 0
 	help
-	  Bytes in the 256 B transmit FIFO before the MAC starts a frame: 0 is 64, 1 128, 2 192,
-	  3 256, 4 40, 5 32, 6 24, 7 16. A higher value protects against underflow (the MMC counter
-	  "tx underflow" of "net stats") at gigabit and costs latency.
+	  Bytes in the transmit FIFO before the MAC starts a frame: 0 is 64, 1 128, 2 192, 3 256,
+	  4 40, 5 32, 6 24, 7 16. A higher value protects against underflow at gigabit and costs
+	  latency. The S31's MAC is a GMAC 3.x (VERSION 0x1037); its HW_FEATURE (0x1b056727) has
+	  no TX FIFO size field, and with store and forward (TSF) it sent 1442 B frames, so the
+	  FIFO holds at least about 1.45 KB. The S31 defaults to 256: at 64 a frame whose first buffer alone reaches the
+	  threshold (a 74 B IPv6 header, then the payload in PSRAM) starts before the payload's
+	  first burst arrives, and under PSRAM load it leaves with a bad CRC. The MMC counter
+	  "tx underflow" stayed at 0 when that happened on the S31, so do not rely on it.
 
 config ETH_XMC_DWC_ETHER_1000
 	bool "Driver for DWC Ethernet MAC-based XMC4XXX"
