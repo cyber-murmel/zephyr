@@ -710,6 +710,7 @@ int handle_http1_static_fs_resource(struct http_resource_detail_static_fs *stati
 #define RESPONSE_TEMPLATE_STATIC_FS                                                                \
 	"HTTP/1.1 200 OK\r\n"                                                                      \
 	"Content-Length: %zd\r\n"                                                                  \
+	"Cache-Control: no-store\r\n"                                                              \
 	"Content-Type: %s%s%s\r\n\r\n"
 #define CONTENT_ENCODING_HEADER "\r\nContent-Encoding: "
 /* Add couple of bytes to response template size to have space
