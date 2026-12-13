@@ -1,0 +1,46 @@
+# Copyright The Zephyr Project Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+config USBH_MSC_CLASS
+	bool "USB Host Mass Storage Class (Bulk-Only, SCSI) [EXPERIMENTAL]"
+	depends on USB_HOST_STACK && DISK_ACCESS
+	select EXPERIMENTAL
+	help
+	  USB Host Mass Storage Class driver. Speaks Bulk-Only Transport and
+	  the transparent SCSI command set (INQUIRY, TEST UNIT READY, REQUEST
+	  SENSE, READ CAPACITY(10), READ(10), WRITE(10)) and registers one disk
+	  named by USBH_MSC_DISK_NAME with the disk access subsystem, so that
+	  FatFs can mount it. One device at a time, logical unit 0.
+
+if USBH_MSC_CLASS
+
+config USBH_MSC_DISK_NAME
+	string "Disk name"
+	default "USB"
+	help
+	  Name under which the disk is registered. It is also the FatFs volume
+	  name, so it must match the entry in FF_VOLUME_STRS.
+
+config USBH_MSC_XFER_SIZE
+	int "Bulk data chunk size in bytes"
+	default 4096
+	range 512 32768
+	help
+	  Largest bulk data stage of a single SCSI command. Larger requests
+	  are split. The chunk is copied through a buffer from the UHC pool,
+	  so UHC_BUF_POOL_SIZE must hold at least one chunk plus the command
+	  buffers.
+
+config USBH_MSC_STACK_SIZE
+	int "Stack size of the MSC init worker"
+	default 2048
+
+config USBH_MSC_READY_TIMEOUT_MS
+	int "Time to wait for the medium to become ready"
+	default 10000
+
+module = USBH_MSC
+module-str = usbh msc
+source "subsys/logging/Kconfig.template.log_config"
+
+endif # USBH_MSC_CLASS
