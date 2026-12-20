@@ -32,3 +32,13 @@ tests:
       - CONFIG_MDNS_RESPONDER_IFACE_POLICY_ALLOWLIST=y
       - CONFIG_MDNS_RESPONDER_IFACE_LIST="dummy0"
       - CONFIG_MDNS_RESPONDER_RUNTIME_IFACE_CONTROL=y
+  net.mdns.shared_name:
+    min_ram: 21
+    extra_configs:
+      # A second, shared name next to the host name (answered without cache flush, TTL 10).
+      - CONFIG_MDNS_RESPONDER_SHARED_NAME="zsdr"
+  net.mdns.skip_link_local:
+    min_ram: 21
+    extra_configs:
+      # The link-local IPv6 address is left out of answers while another one exists.
+      - CONFIG_MDNS_RESPONDER_SKIP_LINK_LOCAL=y

@@ -270,6 +270,23 @@ config MDNS_RESPONDER_TTL
 	help
 	  DNS answers will use the TTL (in seconds).
 
+config MDNS_RESPONDER_SHARED_NAME
+	string "A second name to answer, shared with other hosts"
+	help
+	  The label (without ".local") of a name that many hosts answer, for
+	  example "zsdr" for "zsdr.local". It is matched like the host name, in
+	  any case and as a whole label. Its answers carry a TTL of 10 seconds
+	  and no cache flush bit, so that the answers of several hosts do not
+	  erase each other in a cache. Empty: only the host name is answered.
+
+config MDNS_RESPONDER_SKIP_LINK_LOCAL
+	bool "Leave link-local IPv6 addresses out of answers"
+	depends on NET_IPV6
+	help
+	  A browser cannot open a link-local address (a URL has no zone). When
+	  the interface has another usable IPv6 address, the answers leave the
+	  link-local one out. An interface that has only that one still gives it.
+
 config MDNS_RESPONDER_INIT_PRIO
 	int "Startup priority for the mDNS responder init"
 	default 96

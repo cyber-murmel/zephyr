@@ -60,6 +60,10 @@ extern void dns_dispatcher_svc_handler(struct net_socket_service_event *pev);
  * that knows nothing about multicast DNS, so it is given a short life.
  */
 #define MDNS_LEGACY_TTL 10 /* In seconds */
+/* The shared name is answered by several hosts: a short TTL, and no cache flush, so that
+ * one host's answer does not erase the others' (RFC 6762 10.2).
+ */
+#define MDNS_SHARED_TTL 10 /* In seconds */
 
 #if defined(CONFIG_NET_INTERFACE_NAME_LEN)
 #define INTERFACE_NAME_LEN CONFIG_NET_INTERFACE_NAME_LEN
@@ -511,6 +515,8 @@ struct answer_ctx {
 	int answer_count;
 	uint16_t name_offset;
 	bool legacy;
+	bool shared;
+	bool skip_link_local;
 };
 
 static void add_a_aaaa_answer(struct answer_ctx *ctx, uint32_t ttl,
@@ -540,16 +546,59 @@ static void add_a_aaaa_answer(struct answer_ctx *ctx, uint32_t ttl,
 	 * held for this name. It must not be set in an answer to a legacy
 	 * unicast query, RFC 6762 10.2, because whatever cached that answer
 	 * is not a multicast DNS cache and would read bit 15 as part of the
-	 * class.
+	 * class. Nor in an answer for a name that other hosts answer too.
 	 */
 	net_buf_add_be16(ctx->query,
-			 ctx->legacy ? DNS_CLASS_IN
-				     : (DNS_CLASS_IN | DNS_CLASS_FLUSH));
+			 (ctx->legacy || ctx->shared) ? DNS_CLASS_IN
+						      : (DNS_CLASS_IN | DNS_CLASS_FLUSH));
 	net_buf_add_be32(ctx->query, ttl);
 	net_buf_add_be16(ctx->query, addr_len);
 	net_buf_add_mem(ctx->query, addr, addr_len);
 
 	ctx->answer_count++;
+}
+
+static bool is_answerable(const struct net_if_addr *ifaddr)
+{
+	return ifaddr->addr_state == NET_ADDR_PREFERRED ||
+	       ifaddr->addr_state == NET_ADDR_DEPRECATED;
+}
+
+static bool is_ipv6_link_local(const struct net_if_addr *ifaddr)
+{
+	return ifaddr->address.family == NET_AF_INET6 &&
+	       net_ipv6_is_ll_addr(&ifaddr->address.in6_addr);
+}
+
+static void find_global_ipv6_cb(struct net_if *iface, struct net_if_addr *ifaddr,
+				void *user_data)
+{
+	bool *found = (bool *)user_data;
+
+	if (is_answerable(ifaddr) && !is_ipv6_link_local(ifaddr)) {
+		*found = true;
+	}
+}
+
+/* A link-local address is of no use to a browser (no zone in a URL), so it is left out
+ * when the interface has another IPv6 address to offer.
+ */
+static bool has_non_link_local_ipv6(struct net_if *iface)
+{
+	bool found = false;
+
+	net_if_ipv6_addr_foreach(iface, find_global_ipv6_cb, &found);
+
+	return found;
+}
+
+static uint32_t answer_ttl(const struct answer_ctx *ctx)
+{
+	if (ctx->legacy) {
+		return MDNS_LEGACY_TTL;
+	}
+
+	return ctx->shared ? MDNS_SHARED_TTL : MDNS_TTL;
 }
 
 static void answer_addr_cb(struct net_if *iface, struct net_if_addr *ifaddr,
@@ -560,8 +609,11 @@ static void answer_addr_cb(struct net_if *iface, struct net_if_addr *ifaddr,
 	const uint8_t *addr;
 	uint16_t addr_len;
 
-	if (ifaddr->addr_state != NET_ADDR_PREFERRED &&
-	    ifaddr->addr_state != NET_ADDR_DEPRECATED) {
+	if (!is_answerable(ifaddr)) {
+		return;
+	}
+
+	if (ctx->skip_link_local && is_ipv6_link_local(ifaddr)) {
 		return;
 	}
 
@@ -584,18 +636,18 @@ static void answer_addr_cb(struct net_if *iface, struct net_if_addr *ifaddr,
 		include_name_ptr = false;
 	}
 
-	add_a_aaaa_answer(ctx, ctx->legacy ? MDNS_LEGACY_TTL : MDNS_TTL,
-			  addr_len, addr, include_name_ptr);
+	add_a_aaaa_answer(ctx, answer_ttl(ctx), addr_len, addr, include_name_ptr);
 }
 
 static int create_answer(struct net_buf *query, enum dns_rr_type qtype,
-			 struct net_if *iface, bool legacy, uint16_t dns_id)
+			 struct net_if *iface, bool legacy, bool shared, uint16_t dns_id)
 {
 	struct answer_ctx ctx = {
 		.query = query,
 		.qtype = qtype,
 		.name_offset = DNS_MSG_HEADER_SIZE,
 		.legacy = legacy,
+		.shared = shared,
 	};
 	int ret;
 
@@ -618,6 +670,8 @@ static int create_answer(struct net_buf *query, enum dns_rr_type qtype,
 	if ((qtype == DNS_RR_TYPE_A) && IS_ENABLED(CONFIG_NET_IPV4)) {
 		net_if_ipv4_addr_foreach(iface, answer_addr_cb, &ctx);
 	} else if ((qtype == DNS_RR_TYPE_AAAA) && IS_ENABLED(CONFIG_NET_IPV6)) {
+		ctx.skip_link_local = IS_ENABLED(CONFIG_MDNS_RESPONDER_SKIP_LINK_LOCAL) &&
+				      has_non_link_local_ipv6(iface);
 		net_if_ipv6_addr_foreach(iface, answer_addr_cb, &ctx);
 	} else {
 		return -EINVAL;
@@ -645,6 +699,7 @@ static int send_response(int sock,
 			 struct net_buf *query,
 			 enum dns_rr_type qtype,
 			 struct net_if *recv_if,
+			 bool shared,
 			 uint16_t dns_id)
 {
 	struct net_if *iface;
@@ -676,7 +731,7 @@ static int send_response(int sock,
 		return -EINVAL;
 	}
 
-	ret = create_answer(query, qtype, iface, is_legacy_query(src_addr), dns_id);
+	ret = create_answer(query, qtype, iface, is_legacy_query(src_addr), shared, dns_id);
 	if (ret != 0) {
 		return -ENOMEM;
 	}
@@ -883,6 +938,17 @@ static void send_sd_response(int sock,
 	}
 }
 
+/* Whether the query name, which ends at @p suffix (its ".local"), is the shared name:
+ * the same label, in any case.
+ */
+static bool is_shared_name(const char *name, const char *suffix)
+{
+	const size_t shared_len = sizeof(CONFIG_MDNS_RESPONDER_SHARED_NAME) - 1U;
+
+	return shared_len > 0U && (size_t)(suffix - name) == shared_len &&
+	       strncasecmp(name, CONFIG_MDNS_RESPONDER_SHARED_NAME, shared_len) == 0;
+}
+
 static int dns_read(int sock,
 		    struct net_buf *dns_data,
 		    size_t len,
@@ -966,7 +1032,13 @@ static int dns_read(int sock,
 				family == NET_AF_INET ? "IPv4" : "IPv6", "query",
 				hostname, ".local");
 			send_response(sock, family, src_addr, addrlen,
-				      result, qtype, recv_if, dns_id);
+				      result, qtype, recv_if, false, dns_id);
+		} else if (is_shared_name(result->data, lquery)) {
+			NET_DBG("%s %s %s to our shared name %s%s", "mDNS",
+				family == NET_AF_INET ? "IPv4" : "IPv6", "query",
+				CONFIG_MDNS_RESPONDER_SHARED_NAME, ".local");
+			send_response(sock, family, src_addr, addrlen,
+				      result, qtype, recv_if, true, dns_id);
 		} else if (IS_ENABLED(CONFIG_MDNS_RESPONDER_DNS_SD) &&
 			   (qtype == DNS_RR_TYPE_PTR || qtype == DNS_RR_TYPE_SRV ||
 			    qtype == DNS_RR_TYPE_TXT)) {

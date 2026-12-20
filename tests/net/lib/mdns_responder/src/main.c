@@ -685,6 +685,9 @@ ZTEST(test_mdns_responder, test_basic_query)
 	};
 	int res;
 
+	/* It expects both addresses; test_link_local_* cover the rule that leaves one out. */
+	Z_TEST_SKIP_IFDEF(CONFIG_MDNS_RESPONDER_SKIP_LINK_LOCAL);
+
 	/* Send basic mDNS query for zephyr.local */
 	send_msg(zephyr_local_query, sizeof(zephyr_local_query));
 
@@ -1596,6 +1599,142 @@ ZTEST(test_mdns_responder, test_multihomed_aaaa_on_recv_iface)
 	mh_check_aaaa_on_iface(mh_response_pkt, iface2, iface1);
 
 	mh_reset_capture();
+}
+
+/* Scenarios net.mdns.shared_name and net.mdns.skip_link_local. */
+
+#define SKIP_UNLESS_SHARED_NAME()                                                                  \
+	do {                                                                                       \
+		if (sizeof(CONFIG_MDNS_RESPONDER_SHARED_NAME) == 1) {                              \
+			ztest_test_skip();                                                         \
+		}                                                                                  \
+	} while (0)
+#define HOST_NAME_TTL CONFIG_MDNS_RESPONDER_TTL
+#define SHARED_NAME_TTL 10U
+
+/* An AAAA question for "<label>.local", from port 5353; returns its length. */
+static size_t build_aaaa_query(uint8_t *buf, const char *label)
+{
+	static const uint8_t local_and_question[] = {
+		0x05, 'l', 'o', 'c', 'a', 'l', 0x00, 0x00, 0x1c, 0x00, 0x01
+	};
+	size_t pos = DNS_MSG_HEADER_SIZE;
+
+	memset(buf, 0, DNS_MSG_HEADER_SIZE);
+	buf[5] = 1; /* one question */
+	buf[pos++] = strlen(label);
+	memcpy(&buf[pos], label, strlen(label));
+	pos += strlen(label);
+	memcpy(&buf[pos], local_and_question, sizeof(local_and_question));
+
+	return pos + sizeof(local_and_question);
+}
+
+static void send_aaaa_query(const char *label)
+{
+	uint8_t query[64];
+
+	send_msg(query, build_aaaa_query(query, label));
+}
+
+/* Reads the answer count of the response and leaves the cursor at its first answer's rdata. */
+static uint16_t read_first_answer(struct net_pkt *pkt, struct dns_rr *record,
+				  struct net_in6_addr *addr)
+{
+	struct dns_header header;
+
+	net_pkt_cursor_init(pkt);
+	net_pkt_set_overwrite(pkt, true);
+	zassert_ok(net_pkt_skip(pkt, NET_IPV6UDPH_LEN), "net_pkt skip failed");
+	zassert_ok(net_pkt_read(pkt, &header, sizeof(header)), "net_pkt read failed");
+	skip_labels(pkt);
+	zassert_ok(net_pkt_read(pkt, record, sizeof(*record)), "net_pkt read failed");
+	zassert_ok(net_pkt_read(pkt, addr, sizeof(*addr)), "net_pkt read failed");
+
+	return net_ntohs(header.ancount);
+}
+
+static void expect_answer_flags(const char *label, uint16_t class_, uint32_t ttl)
+{
+	struct dns_rr record;
+	struct net_in6_addr addr;
+
+	send_aaaa_query(label);
+	zassert_ok(k_sem_take(&wait_data, RESPONSE_TIMEOUT), "No response to %s.local", label);
+	zassert_true(read_first_answer(response_pkts[0], &record, &addr) >= 1, "No answer");
+	zassert_equal(net_ntohs(record.class_), class_, "Class 0x%04x of %s.local",
+		      net_ntohs(record.class_), label);
+	zassert_equal(net_ntohl(record.ttl), ttl, "TTL %u of %s.local", net_ntohl(record.ttl),
+		      label);
+}
+
+ZTEST(test_mdns_responder, test_shared_name_answered_without_flush)
+{
+	SKIP_UNLESS_SHARED_NAME();
+
+	expect_answer_flags(CONFIG_MDNS_RESPONDER_SHARED_NAME, DNS_CLASS_IN, SHARED_NAME_TTL);
+}
+
+ZTEST(test_mdns_responder, test_shared_name_matches_in_any_case)
+{
+	SKIP_UNLESS_SHARED_NAME();
+
+	expect_answer_flags("ZsDr", DNS_CLASS_IN, SHARED_NAME_TTL);
+}
+
+ZTEST(test_mdns_responder, test_shared_name_look_alikes_not_answered)
+{
+	static const char *const look_alikes[] = {"zsdr2", "zsd", "xzsdr", "zsdr.zsdr", "zsdrzsdr"};
+
+	SKIP_UNLESS_SHARED_NAME();
+
+	for (size_t i = 0; i < ARRAY_SIZE(look_alikes); i++) {
+		send_aaaa_query(look_alikes[i]);
+		zassert_not_equal(k_sem_take(&wait_data, RESPONSE_TIMEOUT), 0,
+				  "%s.local was answered", look_alikes[i]);
+	}
+}
+
+ZTEST(test_mdns_responder, test_own_name_keeps_flush_bit_and_ttl)
+{
+	SKIP_UNLESS_SHARED_NAME();
+
+	expect_answer_flags("zephyr", DNS_CLASS_IN | DNS_CLASS_FLUSH, HOST_NAME_TTL);
+}
+
+ZTEST(test_mdns_responder, test_link_local_left_out_when_another_address_exists)
+{
+	struct dns_rr record;
+	struct net_in6_addr addr;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_MDNS_RESPONDER_SKIP_LINK_LOCAL);
+
+	send_aaaa_query("zephyr");
+	zassert_ok(k_sem_take(&wait_data, RESPONSE_TIMEOUT), "Did not receive a response");
+	zassert_equal(read_first_answer(response_pkts[0], &record, &addr), 1,
+		      "Expected the global address only");
+	zassert_false(net_ipv6_is_ll_addr(&addr), "The link-local address was answered");
+}
+
+ZTEST(test_mdns_responder, test_link_local_kept_when_it_is_the_only_address)
+{
+	struct net_if_addr *ifaddr;
+	struct dns_rr record;
+	struct net_in6_addr addr;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_MDNS_RESPONDER_SKIP_LINK_LOCAL);
+
+	zassert_true(net_if_ipv6_addr_rm(iface1, &extra_addr), "Cannot remove the global address");
+
+	send_aaaa_query("zephyr");
+	zassert_ok(k_sem_take(&wait_data, RESPONSE_TIMEOUT), "Did not receive a response");
+	zassert_equal(read_first_answer(response_pkts[0], &record, &addr), 1,
+		      "Expected the link-local address");
+	zassert_true(net_ipv6_is_ll_addr(&addr), "Not the link-local address");
+
+	ifaddr = net_if_ipv6_addr_add(iface1, &extra_addr, NET_ADDR_MANUAL, 0);
+	zassert_not_null(ifaddr, "Cannot restore the global address");
+	ifaddr->addr_state = NET_ADDR_PREFERRED;
 }
 
 ZTEST_SUITE(test_mdns_responder, NULL, test_setup, before, cleanup, NULL);
