@@ -279,6 +279,21 @@ config MDNS_RESPONDER_SHARED_NAME
 	  and no cache flush bit, so that the answers of several hosts do not
 	  erase each other in a cache. Empty: only the host name is answered.
 
+config MDNS_RESPONDER_SHARED_NAME_PROBE
+	bool "Probe the shared name and take the next free one on a conflict"
+	depends on MDNS_RESPONDER_SHARED_NAME != "" && !MDNS_RESPONDER_PROBE
+	select NET_MGMT
+	select NET_MGMT_EVENT
+	help
+	  Make the shared name a unique one, as Avahi and macOS do for a host
+	  name. The responder probes for "<name>.local" (RFC 6762 chapter 8)
+	  when the listener starts and at every interface up. On a conflict it
+	  takes "<name>-2", then "<name>-3" and so on, so that n devices on a
+	  network answer as name, name-2 ... name-n. The name is answered only
+	  once it is claimed, with the normal TTL and the cache flush bit. A
+	  claim is logged at info level. The host name is not probed.
+	  The probing runs on the system work queue and needs no thread.
+
 config MDNS_RESPONDER_SKIP_LINK_LOCAL
 	bool "Leave link-local IPv6 addresses out of answers"
 	depends on NET_IPV6

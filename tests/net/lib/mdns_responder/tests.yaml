@@ -42,3 +42,9 @@ tests:
     extra_configs:
       # The link-local IPv6 address is left out of answers while another one exists.
       - CONFIG_MDNS_RESPONDER_SKIP_LINK_LOCAL=y
+  net.mdns.shared_name_probe:
+    min_ram: 21
+    extra_configs:
+      # The shared name is probed, claimed, defended and renamed on a conflict.
+      - CONFIG_MDNS_RESPONDER_SHARED_NAME="zsdr"
+      - CONFIG_MDNS_RESPONDER_SHARED_NAME_PROBE=y

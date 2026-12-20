@@ -25,6 +25,7 @@ LOG_MODULE_REGISTER(net_mdns_responder, CONFIG_MDNS_RESPONDER_LOG_LEVEL);
 #include <limits.h>
 
 #include <zephyr/random/random.h>
+#include <zephyr/sys/byteorder.h>
 #include <zephyr/net/mld.h>
 #include <zephyr/net/net_core.h>
 #include <zephyr/net/net_ip.h>
@@ -64,6 +65,10 @@ extern void dns_dispatcher_svc_handler(struct net_socket_service_event *pev);
  * one host's answer does not erase the others' (RFC 6762 10.2).
  */
 #define MDNS_SHARED_TTL 10 /* In seconds */
+/* A claimed shared name is a host record and unique after the probe: the 120 s of RFC 6762
+ * 10 for host names, short enough that a swapped board is found again within two minutes.
+ */
+#define MDNS_CLAIMED_TTL 120 /* In seconds */
 
 #if defined(CONFIG_NET_INTERFACE_NAME_LEN)
 #define INTERFACE_NAME_LEN CONFIG_NET_INTERFACE_NAME_LEN
@@ -509,15 +514,115 @@ static int init_name_labels(struct net_buf *query)
 	return 0;
 }
 
+enum answer_kind {
+	ANSWER_OWN,	/* the hostname */
+	ANSWER_SHARED,	/* the shared name that other hosts answer too */
+	ANSWER_CLAIMED,	/* the shared name after the probe */
+	ANSWER_GOODBYE,	/* TTL 0: the claimed name is given up, RFC 6762 10.1 */
+};
+
+/* The addresses that went out in the last seconds, to tell our own packets coming back from
+ * those of another host after an address was removed (RFC 6762 8.1: the sender sees its own
+ * multicast too).
+ */
+#define OWN_ADDR_KEEP_MS	5000U
+#define OWN_ADDR_SLOTS		16U
+
 struct answer_ctx {
 	struct net_buf *query;
 	enum dns_rr_type qtype;
 	int answer_count;
 	uint16_t name_offset;
 	bool legacy;
-	bool shared;
+	enum answer_kind kind;
 	bool skip_link_local;
+	/* The records are a probe's proposed records in its authority section: the name is
+	 * the question's, and RFC 6762 8.1 has no cache flush bit on them.
+	 */
+	bool probe;
 };
+
+#if defined(CONFIG_MDNS_RESPONDER_SHARED_NAME_PROBE)
+struct sent_addr {
+	uint8_t len;
+	uint8_t addr[NET_IPV6_ADDR_SIZE];
+	uint32_t sent_ms;
+};
+
+static struct sent_addr sent_addrs[OWN_ADDR_SLOTS];
+static struct k_spinlock sent_addrs_lock;
+
+static bool sent_addr_is_fresh(const struct sent_addr *entry, uint32_t now_ms)
+{
+	return entry->len != 0U && (uint32_t)(now_ms - entry->sent_ms) <= OWN_ADDR_KEEP_MS;
+}
+
+static void remember_sent_address(const uint8_t *addr, uint16_t len)
+{
+	uint32_t now_ms = k_uptime_get_32();
+	struct sent_addr *slot = &sent_addrs[0];
+
+	K_SPINLOCK(&sent_addrs_lock) {
+		ARRAY_FOR_EACH(sent_addrs, i) {
+			struct sent_addr *entry = &sent_addrs[i];
+
+			if (entry->len == len && memcmp(entry->addr, addr, len) == 0) {
+				slot = entry;
+				break;
+			}
+
+			if (!sent_addr_is_fresh(slot, now_ms)) {
+				continue;
+			}
+
+			uint32_t entry_age_ms = now_ms - entry->sent_ms;
+			uint32_t slot_age_ms = now_ms - slot->sent_ms;
+
+			if (!sent_addr_is_fresh(entry, now_ms) || entry_age_ms > slot_age_ms) {
+				slot = entry;
+			}
+		}
+
+		slot->len = len;
+		memcpy(slot->addr, addr, len);
+		slot->sent_ms = now_ms;
+	}
+}
+
+static bool was_sent_recently(const uint8_t *addr, uint16_t len)
+{
+	uint32_t now_ms = k_uptime_get_32();
+	bool found = false;
+
+	K_SPINLOCK(&sent_addrs_lock) {
+		ARRAY_FOR_EACH(sent_addrs, i) {
+			const struct sent_addr *entry = &sent_addrs[i];
+
+			if (sent_addr_is_fresh(entry, now_ms) && entry->len == len &&
+			    memcmp(entry->addr, addr, len) == 0) {
+				found = true;
+			}
+		}
+	}
+
+	return found;
+}
+#else
+static inline void remember_sent_address(const uint8_t *addr, uint16_t len)
+{
+	ARG_UNUSED(addr);
+	ARG_UNUSED(len);
+}
+#endif /* CONFIG_MDNS_RESPONDER_SHARED_NAME_PROBE */
+
+static bool answer_has_flush_bit(const struct answer_ctx *ctx)
+{
+	if (ctx->legacy || ctx->probe) {
+		return false;
+	}
+
+	return ctx->kind == ANSWER_OWN || ctx->kind == ANSWER_CLAIMED;
+}
 
 static void add_a_aaaa_answer(struct answer_ctx *ctx, uint32_t ttl,
 			      uint16_t addr_len, const uint8_t *addr,
@@ -548,12 +653,12 @@ static void add_a_aaaa_answer(struct answer_ctx *ctx, uint32_t ttl,
 	 * is not a multicast DNS cache and would read bit 15 as part of the
 	 * class. Nor in an answer for a name that other hosts answer too.
 	 */
-	net_buf_add_be16(ctx->query,
-			 (ctx->legacy || ctx->shared) ? DNS_CLASS_IN
-						      : (DNS_CLASS_IN | DNS_CLASS_FLUSH));
+	net_buf_add_be16(ctx->query, answer_has_flush_bit(ctx) ? (DNS_CLASS_IN | DNS_CLASS_FLUSH)
+								 : DNS_CLASS_IN);
 	net_buf_add_be32(ctx->query, ttl);
 	net_buf_add_be16(ctx->query, addr_len);
 	net_buf_add_mem(ctx->query, addr, addr_len);
+	remember_sent_address(addr, addr_len);
 
 	ctx->answer_count++;
 }
@@ -592,13 +697,35 @@ static bool has_non_link_local_ipv6(struct net_if *iface)
 	return found;
 }
 
+/* A link-local address is left out when the interface has another IPv6 address to offer. */
+static bool should_skip_link_local(struct net_if *iface)
+{
+	return IS_ENABLED(CONFIG_MDNS_RESPONDER_SKIP_LINK_LOCAL) && has_non_link_local_ipv6(iface);
+}
+
+static bool is_offered_addr(const struct net_if_addr *ifaddr, bool skip_link_local)
+{
+	return is_answerable(ifaddr) && !(skip_link_local && is_ipv6_link_local(ifaddr));
+}
+
 static uint32_t answer_ttl(const struct answer_ctx *ctx)
 {
+	if (ctx->kind == ANSWER_GOODBYE) {
+		return 0U;
+	}
+
 	if (ctx->legacy) {
 		return MDNS_LEGACY_TTL;
 	}
 
-	return ctx->shared ? MDNS_SHARED_TTL : MDNS_TTL;
+	switch (ctx->kind) {
+	case ANSWER_SHARED:
+		return MDNS_SHARED_TTL;
+	case ANSWER_CLAIMED:
+		return MDNS_CLAIMED_TTL;
+	default:
+		return MDNS_TTL;
+	}
 }
 
 static void answer_addr_cb(struct net_if *iface, struct net_if_addr *ifaddr,
@@ -609,11 +736,7 @@ static void answer_addr_cb(struct net_if *iface, struct net_if_addr *ifaddr,
 	const uint8_t *addr;
 	uint16_t addr_len;
 
-	if (!is_answerable(ifaddr)) {
-		return;
-	}
-
-	if (ctx->skip_link_local && is_ipv6_link_local(ifaddr)) {
+	if (!is_offered_addr(ifaddr, ctx->skip_link_local)) {
 		return;
 	}
 
@@ -632,22 +755,39 @@ static void answer_addr_cb(struct net_if *iface, struct net_if_addr *ifaddr,
 	 * question rather than to the first answer, so every answer points at
 	 * it, the first one included.
 	 */
-	if (ctx->answer_count == 0 && !ctx->legacy) {
+	if (ctx->answer_count == 0 && !ctx->legacy && !ctx->probe) {
 		include_name_ptr = false;
 	}
 
 	add_a_aaaa_answer(ctx, answer_ttl(ctx), addr_len, addr, include_name_ptr);
 }
 
+/* Adds an A record for every IPv4 address and an AAAA record for every IPv6 address of the
+ * interface that is offered, the type being the one of the address.
+ */
+static void add_address_answers(struct answer_ctx *ctx, struct net_if *iface)
+{
+	if (IS_ENABLED(CONFIG_NET_IPV4)) {
+		ctx->qtype = DNS_RR_TYPE_A;
+		net_if_ipv4_addr_foreach(iface, answer_addr_cb, ctx);
+	}
+
+	if (IS_ENABLED(CONFIG_NET_IPV6)) {
+		ctx->qtype = DNS_RR_TYPE_AAAA;
+		ctx->skip_link_local = should_skip_link_local(iface);
+		net_if_ipv6_addr_foreach(iface, answer_addr_cb, ctx);
+	}
+}
+
 static int create_answer(struct net_buf *query, enum dns_rr_type qtype,
-			 struct net_if *iface, bool legacy, bool shared, uint16_t dns_id)
+			 struct net_if *iface, bool legacy, enum answer_kind kind, uint16_t dns_id)
 {
 	struct answer_ctx ctx = {
 		.query = query,
 		.qtype = qtype,
 		.name_offset = DNS_MSG_HEADER_SIZE,
 		.legacy = legacy,
-		.shared = shared,
+		.kind = kind,
 	};
 	int ret;
 
@@ -667,11 +807,13 @@ static int create_answer(struct net_buf *query, enum dns_rr_type qtype,
 		net_buf_add_be16(query, DNS_CLASS_IN);
 	}
 
-	if ((qtype == DNS_RR_TYPE_A) && IS_ENABLED(CONFIG_NET_IPV4)) {
+	if (IS_ENABLED(CONFIG_MDNS_RESPONDER_SHARED_NAME_PROBE) && qtype == DNS_RR_TYPE_ANY) {
+		/* RFC 6762 8.2 probes ask ANY: the answer is every address record. */
+		add_address_answers(&ctx, iface);
+	} else if ((qtype == DNS_RR_TYPE_A) && IS_ENABLED(CONFIG_NET_IPV4)) {
 		net_if_ipv4_addr_foreach(iface, answer_addr_cb, &ctx);
 	} else if ((qtype == DNS_RR_TYPE_AAAA) && IS_ENABLED(CONFIG_NET_IPV6)) {
-		ctx.skip_link_local = IS_ENABLED(CONFIG_MDNS_RESPONDER_SKIP_LINK_LOCAL) &&
-				      has_non_link_local_ipv6(iface);
+		ctx.skip_link_local = should_skip_link_local(iface);
 		net_if_ipv6_addr_foreach(iface, answer_addr_cb, &ctx);
 	} else {
 		return -EINVAL;
@@ -699,7 +841,7 @@ static int send_response(int sock,
 			 struct net_buf *query,
 			 enum dns_rr_type qtype,
 			 struct net_if *recv_if,
-			 bool shared,
+			 enum answer_kind kind,
 			 uint16_t dns_id)
 {
 	struct net_if *iface;
@@ -731,7 +873,7 @@ static int send_response(int sock,
 		return -EINVAL;
 	}
 
-	ret = create_answer(query, qtype, iface, is_legacy_query(src_addr), shared, dns_id);
+	ret = create_answer(query, qtype, iface, is_legacy_query(src_addr), kind, dns_id);
 	if (ret != 0) {
 		return -ENOMEM;
 	}
@@ -949,6 +1091,943 @@ static bool is_shared_name(const char *name, const char *suffix)
 	       strncasecmp(name, CONFIG_MDNS_RESPONDER_SHARED_NAME, shared_len) == 0;
 }
 
+enum name_state {
+	NAME_IDLE,	/* not claimed, not probing: no name is answered */
+	NAME_PROBING,	/* the candidate is being probed */
+	NAME_CLAIMED,	/* the candidate is ours */
+};
+
+#if defined(CONFIG_MDNS_RESPONDER_SHARED_NAME_PROBE) || \
+	defined(CONFIG_MDNS_RESPONDER_RUNTIME_IFACE_CONTROL)
+/* Held while the listener sockets are closed and opened, and by whoever sends on them. */
+static K_MUTEX_DEFINE(reconfigure_lock);
+#endif
+
+#if defined(CONFIG_MDNS_RESPONDER_SHARED_NAME_PROBE)
+
+/* RFC 6762 8.1: three probes 250 ms apart, the first after a random 0 to 250 ms, and the
+ * name is ours 250 ms after the third. 8.2: a host that loses a tie waits one second.
+ * 8.1: after 15 conflicts within 10 s, wait 5 s before the next probe.
+ */
+#define NAME_PROBE_COUNT		3U
+#define NAME_PROBE_INTERVAL_MS		250U
+#define NAME_PROBE_START_DELAY_MAX_MS	250U
+#define NAME_PROBE_TIE_LOST_DELAY_MS	1000U
+#define NAME_PROBE_NO_LINK_DELAY_MS	1000U
+#define NAME_CONFLICT_WINDOW_MS		10000
+#define NAME_CONFLICT_LIMIT		15U
+#define NAME_CONFLICT_PENALTY_MS	5000U
+/* Five digits of suffix: "<name>-99999". */
+#define NAME_SUFFIX_MAX			99999U
+#define NAME_LABEL_SIZE			(sizeof(CONFIG_MDNS_RESPONDER_SHARED_NAME) + 6U)
+#define NAME_FQDN_SIZE			(NAME_LABEL_SIZE + sizeof(".local") - 1U)
+#define RR_RDATA_MAX			NET_IPV6_ADDR_SIZE
+#define DNS_RR_FIXED_LEN		10U /* type, class, ttl, rdlength */
+
+/* Offsets of the counts in the DNS header. */
+#define DNS_QDCOUNT_OFFSET	(DNS_HEADER_ID_LEN + DNS_HEADER_FLAGS_LEN)
+#define DNS_ANCOUNT_OFFSET	(DNS_QDCOUNT_OFFSET + DNS_QDCOUNT_LEN)
+#define DNS_NSCOUNT_OFFSET	(DNS_ANCOUNT_OFFSET + DNS_ANCOUNT_LEN)
+
+/* The candidate is the configured name for suffix 1, "<name>-<suffix>" above. Everything
+ * is guarded by claim_lock, which is held for a few instructions and never across a call
+ * that can block. generation counts every change that makes a running probe round
+ * obsolete.
+ */
+static struct {
+	enum name_state state;
+	uint32_t suffix;
+	uint32_t generation;
+	uint32_t held_suffix;		/* the name we claimed and have not retracted, or 0 */
+	uint32_t goodbye_suffix;	/* a given-up claimed name still to retract, or 0 */
+	uint8_t probes_sent;
+	uint8_t conflicts;
+	bool announce_pending;
+	int64_t conflict_window_start_ms;
+} claim = { .suffix = 1U };
+
+static struct k_spinlock claim_lock;
+static void claim_work_handler(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(claim_work, claim_work_handler);
+
+struct claim_snapshot {
+	enum name_state state;
+	uint32_t suffix;
+	uint32_t generation;
+};
+
+/* A record reduced to what RFC 6762 8.2 compares: class, type and rdata. */
+struct rr_key {
+	uint16_t class_;
+	uint16_t type;
+	uint8_t rdlen;
+	uint8_t rdata[RR_RDATA_MAX];
+};
+
+struct rr_view {
+	uint16_t type;
+	uint16_t class_;
+	uint16_t rdlen;
+	uint32_t ttl;
+	size_t name_pos;
+	const uint8_t *rdata;
+};
+
+/* The smallest key that is greater than prev (the smallest of all without prev). */
+struct next_key {
+	const struct rr_key *prev;
+	struct rr_key best;
+	bool found;
+};
+
+struct own_keys_ctx {
+	struct next_key next;
+	bool skip_link_local;
+};
+
+static void format_label(char *label, size_t size, uint32_t suffix)
+{
+	if (suffix <= 1U) {
+		snprintk(label, size, "%s", CONFIG_MDNS_RESPONDER_SHARED_NAME);
+	} else {
+		snprintk(label, size, "%s-%u", CONFIG_MDNS_RESPONDER_SHARED_NAME, suffix);
+	}
+}
+
+static void take_claim_snapshot(struct claim_snapshot *snapshot)
+{
+	K_SPINLOCK(&claim_lock) {
+		snapshot->state = claim.state;
+		snapshot->suffix = claim.suffix;
+		snapshot->generation = claim.generation;
+	}
+}
+
+static uint32_t random_start_delay_ms(void)
+{
+	return sys_rand32_get() % (NAME_PROBE_START_DELAY_MAX_MS + 1U);
+}
+
+/* Starts a new probe round for the current candidate. Call with claim_lock held. */
+static void restart_round_locked(uint32_t delay_ms)
+{
+	claim.announce_pending = false;
+	claim.state = NAME_PROBING;
+	claim.probes_sent = 0U;
+	claim.generation++;
+	k_work_reschedule(&claim_work, K_MSEC(delay_ms));
+}
+
+/* Set once mdns_responder_init() has set up the listeners. Before that the sockets are still
+ * zero, which is a valid descriptor, so an early event must not make the work item send.
+ */
+static volatile bool listeners_ready;
+
+static void name_listeners_ready(void)
+{
+	listeners_ready = true;
+}
+
+/* The listener is up or an interface came up: (re)probe the name we have or want. */
+static void name_probe_start(void)
+{
+	K_SPINLOCK(&claim_lock) {
+		restart_round_locked(random_start_delay_ms());
+	}
+}
+
+/* An address that can be answered came or went: a probe round that is running proposes it
+ * (the tie-break needs it), a claimed name announces it.
+ */
+static void name_addresses_changed(void)
+{
+	K_SPINLOCK(&claim_lock) {
+		if (claim.state == NAME_PROBING) {
+			restart_round_locked(random_start_delay_ms());
+		} else if (claim.state == NAME_CLAIMED) {
+			claim.announce_pending = true;
+			k_work_reschedule(&claim_work, K_MSEC(random_start_delay_ms()));
+		}
+	}
+}
+
+/* Call with claim_lock held. */
+static void count_conflict_locked(uint32_t *delay_ms)
+{
+	int64_t now_ms = k_uptime_get();
+
+	if (now_ms - claim.conflict_window_start_ms > NAME_CONFLICT_WINDOW_MS) {
+		claim.conflict_window_start_ms = now_ms;
+		claim.conflicts = 0U;
+	}
+
+	if (++claim.conflicts >= NAME_CONFLICT_LIMIT) {
+		claim.conflicts = 0U;
+		*delay_ms = NAME_CONFLICT_PENALTY_MS;
+	}
+}
+
+/* Another host has the name that the snapshot saw. A candidate that is only probed moves
+ * on to the next one. A claimed name is probed again first, RFC 6762 9, and moves on if that
+ * probe meets the conflict too. A conflict about a name that is already gone is ignored.
+ */
+static void name_conflict(const struct claim_snapshot *seen)
+{
+	K_SPINLOCK(&claim_lock) {
+		uint32_t delay_ms = random_start_delay_ms();
+
+		if (claim.generation != seen->generation) {
+			K_SPINLOCK_BREAK;
+		}
+
+		if (claim.state == NAME_PROBING) {
+			/* The name moves on: the caches still hold the one we claimed before. A
+			 * goodbye that is still pending (a second conflict before the work item
+			 * ran) stays.
+			 */
+			if (claim.held_suffix != 0U) {
+				claim.goodbye_suffix = claim.held_suffix;
+				claim.held_suffix = 0U;
+			}
+			claim.suffix = claim.suffix >= NAME_SUFFIX_MAX ? 1U : claim.suffix + 1U;
+		}
+
+		count_conflict_locked(&delay_ms);
+		restart_round_locked(delay_ms);
+	}
+}
+
+static void name_probe_lost_tie(const struct claim_snapshot *seen)
+{
+	K_SPINLOCK(&claim_lock) {
+		if (claim.generation == seen->generation && claim.state == NAME_PROBING) {
+			restart_round_locked(NAME_PROBE_TIE_LOST_DELAY_MS);
+		}
+	}
+}
+
+/* Whether the query name (without its ".local") is the candidate or the claimed name. */
+static enum name_state name_query_state(const char *name, const char *suffix,
+					struct claim_snapshot *snapshot)
+{
+	char label[NAME_LABEL_SIZE];
+	size_t name_len = suffix - name;
+
+	take_claim_snapshot(snapshot);
+	if (snapshot->state == NAME_IDLE) {
+		return NAME_IDLE;
+	}
+
+	format_label(label, sizeof(label), snapshot->suffix);
+
+	if (name_len != strlen(label) || strncasecmp(name, label, name_len) != 0) {
+		return NAME_IDLE;
+	}
+
+	return snapshot->state;
+}
+
+/* Returns the position behind the name at pos. */
+static int skip_name(const uint8_t *msg, size_t len, size_t pos)
+{
+	while (pos < len) {
+		uint8_t label_len = msg[pos];
+
+		if (label_len == 0U) {
+			return pos + 1;
+		}
+
+		if ((label_len & NS_CMPRSFLGS) == NS_CMPRSFLGS) {
+			return pos + DNS_POINTER_SIZE <= len ? (int)(pos + DNS_POINTER_SIZE)
+							      : -EMSGSIZE;
+		}
+
+		if ((label_len & NS_CMPRSFLGS) != 0U) {
+			return -EINVAL;
+		}
+
+		pos += DNS_LABEL_LEN_SIZE + label_len;
+	}
+
+	return -EMSGSIZE;
+}
+
+/* Reads the record at pos and returns the position behind it. */
+static int read_record(const uint8_t *msg, size_t len, size_t pos, struct rr_view *rr)
+{
+	int ret = skip_name(msg, len, pos);
+
+	if (ret < 0) {
+		return ret;
+	}
+
+	rr->name_pos = pos;
+	pos = ret;
+
+	if (pos + DNS_RR_FIXED_LEN > len) {
+		return -EMSGSIZE;
+	}
+
+	rr->type = sys_get_be16(&msg[pos]);
+	rr->class_ = sys_get_be16(&msg[pos + DNS_QTYPE_LEN]) & ~DNS_CLASS_FLUSH;
+	rr->ttl = sys_get_be32(&msg[pos + DNS_QTYPE_LEN + DNS_QCLASS_LEN]);
+	rr->rdlen = sys_get_be16(&msg[pos + DNS_RR_FIXED_LEN - DNS_RDLENGTH_LEN]);
+	pos += DNS_RR_FIXED_LEN;
+
+	if (pos + rr->rdlen > len) {
+		return -EMSGSIZE;
+	}
+
+	rr->rdata = &msg[pos];
+
+	return pos + rr->rdlen;
+}
+
+static int skip_records(const uint8_t *msg, size_t len, size_t pos, uint16_t count)
+{
+	struct rr_view rr;
+
+	while (count-- > 0U) {
+		int ret = read_record(msg, len, pos, &rr);
+
+		if (ret < 0) {
+			return ret;
+		}
+
+		pos = ret;
+	}
+
+	return pos;
+}
+
+static int skip_questions(const uint8_t *msg, size_t len, size_t pos, uint16_t count)
+{
+	while (count-- > 0U) {
+		int ret = skip_name(msg, len, pos);
+
+		if (ret < 0) {
+			return ret;
+		}
+
+		pos = ret + DNS_QTYPE_LEN + DNS_QCLASS_LEN;
+	}
+
+	return pos <= len ? (int)pos : -EMSGSIZE;
+}
+
+/* Whether the (possibly compressed) name at pos is the dotted name, in any case. */
+static bool name_equals(const uint8_t *msg, size_t len, size_t pos, const char *dotted)
+{
+	uint8_t pointer_hops = 0U;
+
+	while (pos < len) {
+		uint8_t label_len = msg[pos];
+
+		if (label_len == 0U) {
+			return *dotted == '\0';
+		}
+
+		if ((label_len & NS_CMPRSFLGS) == NS_CMPRSFLGS) {
+			if (pos + 1 >= len || ++pointer_hops > 4) {
+				return false;
+			}
+
+			pos = ((label_len & ~NS_CMPRSFLGS) << 8) | msg[pos + 1];
+			continue;
+		}
+
+		if (label_len > DNS_LABEL_MAX_SIZE || pos + 1 + label_len > len ||
+		    strlen(dotted) < label_len ||
+		    strncasecmp(dotted, (const char *)&msg[pos + 1], label_len) != 0) {
+			return false;
+		}
+
+		dotted += label_len;
+		if (*dotted == '.') {
+			dotted++;
+		} else if (*dotted != '\0') {
+			return false;
+		}
+
+		pos += DNS_LABEL_LEN_SIZE + label_len;
+	}
+
+	return false;
+}
+
+static bool is_own_address(const struct rr_view *rr)
+{
+	if (IS_ENABLED(CONFIG_NET_IPV4) && rr->type == DNS_RR_TYPE_A &&
+	    rr->rdlen == NET_IPV4_ADDR_SIZE) {
+		struct net_in_addr addr;
+
+		memcpy(&addr, rr->rdata, sizeof(addr));
+		return net_if_ipv4_addr_lookup(&addr, NULL) != NULL ||
+		       was_sent_recently(rr->rdata, rr->rdlen);
+	}
+
+	if (IS_ENABLED(CONFIG_NET_IPV6) && rr->type == DNS_RR_TYPE_AAAA &&
+	    rr->rdlen == NET_IPV6_ADDR_SIZE) {
+		return net_if_ipv6_addr_lookup_raw(rr->rdata, NULL) != NULL ||
+		       was_sent_recently(rr->rdata, rr->rdlen);
+	}
+
+	return false;
+}
+
+static bool is_foreign_address_record(const struct rr_view *rr)
+{
+	bool address_type = rr->type == DNS_RR_TYPE_A || rr->type == DNS_RR_TYPE_AAAA;
+
+	/* A TTL 0 record is a goodbye: the other host gives the name up, RFC 6762 10.1. */
+	return address_type && rr->class_ == DNS_CLASS_IN && rr->ttl != 0U && !is_own_address(rr);
+}
+
+/* A response that gives our candidate or claimed name another address is a conflict, RFC 6762
+ * 8.1 and 9. Our own packets coming back carry our own addresses and are no conflict.
+ */
+static void handle_name_response(const uint8_t *msg, size_t len)
+{
+	char fqdn[NAME_FQDN_SIZE];
+	struct claim_snapshot seen;
+	uint16_t answers = sys_get_be16(&msg[DNS_ANCOUNT_OFFSET]);
+	int pos = skip_questions(msg, len, DNS_MSG_HEADER_SIZE,
+				 sys_get_be16(&msg[DNS_QDCOUNT_OFFSET]));
+
+	take_claim_snapshot(&seen);
+	if (seen.state == NAME_IDLE) {
+		return;
+	}
+
+	format_label(fqdn, sizeof(fqdn), seen.suffix);
+	strncat(fqdn, ".local", sizeof(fqdn) - strlen(fqdn) - 1U);
+
+	while (pos >= 0 && answers-- > 0U) {
+		struct rr_view rr;
+		int next = read_record(msg, len, pos, &rr);
+
+		if (next < 0) {
+			return;
+		}
+
+		pos = next;
+
+		if (is_foreign_address_record(&rr) && name_equals(msg, len, rr.name_pos, fqdn)) {
+			NET_DBG("mDNS: conflict for %s", fqdn);
+			name_conflict(&seen);
+			return;
+		}
+	}
+}
+
+static int compare_rr_keys(const struct rr_key *a, const struct rr_key *b)
+{
+	int ret;
+
+	if (a->class_ != b->class_) {
+		return a->class_ < b->class_ ? -1 : 1;
+	}
+
+	if (a->type != b->type) {
+		return a->type < b->type ? -1 : 1;
+	}
+
+	ret = memcmp(a->rdata, b->rdata, MIN(a->rdlen, b->rdlen));
+	if (ret != 0) {
+		return ret;
+	}
+
+	return (int)a->rdlen - (int)b->rdlen;
+}
+
+static void consider_key(struct next_key *next, const struct rr_key *key)
+{
+	if (next->prev != NULL && compare_rr_keys(key, next->prev) <= 0) {
+		return;
+	}
+
+	if (!next->found || compare_rr_keys(key, &next->best) < 0) {
+		next->best = *key;
+		next->found = true;
+	}
+}
+
+static void own_key_cb(struct net_if *iface, struct net_if_addr *ifaddr, void *user_data)
+{
+	struct own_keys_ctx *ctx = user_data;
+	struct rr_key key = { .class_ = DNS_CLASS_IN };
+
+	if (!is_offered_addr(ifaddr, ctx->skip_link_local)) {
+		return;
+	}
+
+	if (ifaddr->address.family == NET_AF_INET6) {
+		key.type = DNS_RR_TYPE_AAAA;
+		key.rdlen = NET_IPV6_ADDR_SIZE;
+		memcpy(key.rdata, ifaddr->address.in6_addr.s6_addr, NET_IPV6_ADDR_SIZE);
+	} else {
+		key.type = DNS_RR_TYPE_A;
+		key.rdlen = NET_IPV4_ADDR_SIZE;
+		memcpy(key.rdata, ifaddr->address.in_addr.s4_addr, NET_IPV4_ADDR_SIZE);
+	}
+
+	consider_key(&ctx->next, &key);
+}
+
+/* Our records (the ones a probe on iface proposes) after prev, the smallest first. */
+static bool next_own_key(struct net_if *iface, const struct rr_key *prev, struct rr_key *out)
+{
+	struct own_keys_ctx ctx = {
+		.next = { .prev = prev },
+		.skip_link_local = should_skip_link_local(iface),
+	};
+
+	if (IS_ENABLED(CONFIG_NET_IPV4)) {
+		net_if_ipv4_addr_foreach(iface, own_key_cb, &ctx);
+	}
+
+	if (IS_ENABLED(CONFIG_NET_IPV6)) {
+		net_if_ipv6_addr_foreach(iface, own_key_cb, &ctx);
+	}
+
+	if (ctx.next.found) {
+		*out = ctx.next.best;
+	}
+
+	return ctx.next.found;
+}
+
+/* The records of the message's authority section after prev, the smallest first. */
+static bool next_packet_key(const uint8_t *msg, size_t len, size_t pos, uint16_t count,
+			    const struct rr_key *prev, struct rr_key *out)
+{
+	struct next_key next = { .prev = prev };
+
+	while (count-- > 0U) {
+		struct rr_view rr;
+		struct rr_key key = { 0 };
+		int ret = read_record(msg, len, pos, &rr);
+
+		if (ret < 0) {
+			break;
+		}
+
+		pos = ret;
+		key.class_ = rr.class_;
+		key.type = rr.type;
+		key.rdlen = MIN(rr.rdlen, RR_RDATA_MAX);
+		memcpy(key.rdata, rr.rdata, key.rdlen);
+		consider_key(&next, &key);
+	}
+
+	if (next.found) {
+		*out = next.best;
+	}
+
+	return next.found;
+}
+
+/* RFC 6762 8.2: both sets in ascending order, compared record by record. The set that runs
+ * out first, or has the smaller record, is lower. Returns <0 if ours is lower. The sets are
+ * walked with "the smallest after the last one" so that no copy of either is kept.
+ */
+static int compare_authority(const uint8_t *msg, size_t len, size_t pos, uint16_t count,
+			     struct net_if *iface)
+{
+	struct rr_key own_key;
+	struct rr_key their_key;
+	const struct rr_key *own_prev = NULL;
+	const struct rr_key *their_prev = NULL;
+
+	while (true) {
+		bool has_own = next_own_key(iface, own_prev, &own_key);
+		bool has_their = next_packet_key(msg, len, pos, count, their_prev, &their_key);
+		int ret;
+
+		if (!has_own || !has_their) {
+			return (int)has_own - (int)has_their;
+		}
+
+		ret = compare_rr_keys(&own_key, &their_key);
+		if (ret != 0) {
+			return ret;
+		}
+
+		own_prev = &own_key;
+		their_prev = &their_key;
+	}
+}
+
+/* Whether every record of the authority section is an address of ours (or was, a moment
+ * ago): the probe is our own, coming back, and there is no one to tie with.
+ */
+static bool authority_is_own(const uint8_t *msg, size_t len, size_t pos, uint16_t count)
+{
+	while (count-- > 0U) {
+		struct rr_view rr;
+		int ret = read_record(msg, len, pos, &rr);
+
+		if (ret < 0 || !is_own_address(&rr)) {
+			return false;
+		}
+
+		pos = ret;
+	}
+
+	return true;
+}
+
+/* A probe for the name we are probing too: the host with the lower records yields. pos is
+ * the end of the questions.
+ */
+static void handle_name_probe_tie(const uint8_t *msg, size_t len, size_t pos,
+				  struct net_if *iface, const struct claim_snapshot *seen)
+{
+	uint16_t answers = sys_get_be16(&msg[DNS_ANCOUNT_OFFSET]);
+	uint16_t authority = sys_get_be16(&msg[DNS_NSCOUNT_OFFSET]);
+	int authority_pos = skip_records(msg, len, pos, answers);
+
+	if (authority == 0U || authority_pos < 0 || iface == NULL ||
+	    authority_is_own(msg, len, authority_pos, authority)) {
+		return;
+	}
+
+	if (compare_authority(msg, len, authority_pos, authority, iface) < 0) {
+		NET_DBG("mDNS: lost the tie for the name, probing again");
+		name_probe_lost_tie(seen);
+	}
+}
+
+static int send_multicast(int sock, net_sa_family_t family, struct net_if *iface,
+			  struct net_buf *buf)
+{
+	net_socklen_t dst_len;
+	int ret;
+
+	COND_CODE_1(IS_ENABLED(CONFIG_NET_IPV6),
+		    (struct net_sockaddr_in6), (struct net_sockaddr_in)) dst;
+
+	ret = setup_dst_addr(sock, family, NULL, 0, (struct net_sockaddr *)&dst, &dst_len);
+	if (ret < 0) {
+		return ret;
+	}
+
+	ret = zsock_sendto(sock, buf->data, buf->len, 0, (struct net_sockaddr *)&dst, dst_len);
+	if (ret < 0) {
+		return -errno;
+	}
+
+	net_stats_update_dns_sent(iface);
+
+	return 0;
+}
+
+/* A probe: the question "<label>.local ANY", and our records in the authority section, RFC
+ * 6762 8.1. Without the unicast response bit: the listener sockets are bound to the multicast
+ * group, so a unicast reply from a host that holds the name would never reach dns_read().
+ */
+static int build_probe(struct net_buf *buf, const char *label, struct net_if *iface)
+{
+	static const char local_label[] = "local";
+	struct answer_ctx ctx = {
+		.query = buf,
+		.name_offset = DNS_MSG_HEADER_SIZE,
+		.probe = true,
+	};
+	size_t label_len = strlen(label);
+
+	if (net_buf_tailroom(buf) < DNS_MSG_HEADER_SIZE + DNS_LABEL_LEN_SIZE + label_len +
+				    sizeof(local_label) + DNS_LABEL_LEN_SIZE + 1U +
+				    DNS_QTYPE_LEN + DNS_QCLASS_LEN) {
+		return -ENOBUFS;
+	}
+
+	(void)memset(net_buf_add(buf, DNS_MSG_HEADER_SIZE), 0, DNS_MSG_HEADER_SIZE);
+	sys_put_be16(1U, &buf->data[DNS_QDCOUNT_OFFSET]);
+	net_buf_add_u8(buf, label_len);
+	net_buf_add_mem(buf, label, label_len);
+	net_buf_add_u8(buf, sizeof(local_label) - 1U);
+	net_buf_add_mem(buf, local_label, sizeof(local_label) - 1U);
+	net_buf_add_u8(buf, 0U);
+	net_buf_add_be16(buf, DNS_RR_TYPE_ANY);
+	net_buf_add_be16(buf, DNS_CLASS_IN);
+
+	add_address_answers(&ctx, iface);
+	if (ctx.answer_count == 0) {
+		/* A probe without records could not be told apart in a tie, RFC 6762 8.2. */
+		return -EAGAIN;
+	}
+
+	sys_put_be16(ctx.answer_count, &buf->data[DNS_NSCOUNT_OFFSET]);
+
+	return 0;
+}
+
+/* The announcement: the answer an ANY query for the name would get, sent unasked. */
+static int build_announcement(struct net_buf *buf, const char *label, struct net_if *iface)
+{
+	char fqdn[NAME_FQDN_SIZE];
+
+	snprintk(fqdn, sizeof(fqdn), "%s.local", label);
+	(void)memset(buf->data, 0, net_buf_tailroom(buf));
+	net_buf_add_mem(buf, fqdn, strlen(fqdn));
+
+	return create_answer(buf, DNS_RR_TYPE_ANY, iface, false, ANSWER_CLAIMED, 0U);
+}
+
+/* The announcement with TTL 0: caches drop the name, RFC 6762 10.1. It is dropped without a
+ * trace when the interface has no address left (create_answer fails), and an address that went
+ * before (the 169.254 one when a lease arrives) is retracted by neither packet: caches keep it
+ * for up to the 120 s TTL.
+ */
+static int build_goodbye(struct net_buf *buf, const char *label, struct net_if *iface)
+{
+	char fqdn[NAME_FQDN_SIZE];
+
+	snprintk(fqdn, sizeof(fqdn), "%s.local", label);
+	(void)memset(buf->data, 0, net_buf_tailroom(buf));
+	net_buf_add_mem(buf, fqdn, strlen(fqdn));
+
+	return create_answer(buf, DNS_RR_TYPE_ANY, iface, false, ANSWER_GOODBYE, 0U);
+}
+
+typedef int (*build_packet_fn)(struct net_buf *buf, const char *label, struct net_if *iface);
+
+static int send_built_packet(int sock, net_sa_family_t family, struct net_if *iface,
+			     build_packet_fn build, const char *label)
+{
+	struct net_buf *buf;
+	int ret;
+
+	if (sock < 0 || iface == NULL) {
+		return -ENOTCONN;
+	}
+
+	buf = net_buf_alloc(&mdns_msg_pool, BUF_ALLOC_TIMEOUT);
+	if (buf == NULL) {
+		return -ENOMEM;
+	}
+
+	ret = build(buf, label, iface);
+	if (ret == 0) {
+		ret = send_multicast(sock, family, iface, buf);
+	}
+
+	net_buf_unref(buf);
+
+	return ret;
+}
+
+/* Sends the packet on the socket of every enabled interface; returns how many went out. The
+ * sockets are closed and opened under reconfigure_lock, so they are used under it too.
+ */
+static uint8_t send_on_all_sockets(build_packet_fn build, const char *label)
+{
+	uint8_t sent = 0U;
+
+	if (!listeners_ready) {
+		return 0U;
+	}
+
+	k_mutex_lock(&reconfigure_lock, K_FOREVER);
+#if defined(CONFIG_NET_IPV6)
+	ARRAY_FOR_EACH(v6_ctx, i) {
+		if (send_built_packet(v6_ctx[i].sock, NET_AF_INET6,
+				      net_if_get_by_index(i + 1), build, label) == 0) {
+			sent++;
+		}
+	}
+#endif
+#if defined(CONFIG_NET_IPV4)
+	ARRAY_FOR_EACH(v4_ctx, i) {
+		if (send_built_packet(v4_ctx[i].sock, NET_AF_INET,
+				      net_if_get_by_index(i + 1), build, label) == 0) {
+			sent++;
+		}
+	}
+#endif
+	k_mutex_unlock(&reconfigure_lock);
+
+	return sent;
+}
+
+/* No probe went out (no socket or no link): the round is not counted, and tried again. */
+static void probe_round(const struct claim_snapshot *round, const char *label)
+{
+	if (send_on_all_sockets(build_probe, label) > 0) {
+		return;
+	}
+
+	K_SPINLOCK(&claim_lock) {
+		if (claim.generation == round->generation) {
+			claim.probes_sent--;
+			k_work_reschedule(&claim_work, K_MSEC(NAME_PROBE_NO_LINK_DELAY_MS));
+		}
+	}
+}
+
+/* The announcement reached no one (no address yet): try again. */
+static void announce_again(const struct claim_snapshot *round)
+{
+	K_SPINLOCK(&claim_lock) {
+		if (claim.generation == round->generation && claim.state == NAME_CLAIMED) {
+			claim.announce_pending = true;
+			k_work_reschedule(&claim_work, K_MSEC(NAME_PROBE_NO_LINK_DELAY_MS));
+		}
+	}
+}
+
+static void send_announcement(const struct claim_snapshot *round, const char *label)
+{
+	if (send_on_all_sockets(build_announcement, label) == 0U) {
+		announce_again(round);
+	}
+}
+
+static void send_goodbye(uint32_t suffix)
+{
+	char label[NAME_LABEL_SIZE];
+
+	format_label(label, sizeof(label), suffix);
+	(void)send_on_all_sockets(build_goodbye, label);
+}
+
+static void claim_work_handler(struct k_work *work)
+{
+	char label[NAME_LABEL_SIZE];
+	struct claim_snapshot round;
+	uint32_t goodbye_suffix;
+	bool announce = false;
+	bool claimed = false;
+
+	ARG_UNUSED(work);
+
+	K_SPINLOCK(&claim_lock) {
+		round.state = claim.state;
+		round.suffix = claim.suffix;
+		round.generation = claim.generation;
+		goodbye_suffix = claim.goodbye_suffix;
+		claim.goodbye_suffix = 0U;
+
+		if (claim.state == NAME_CLAIMED) {
+			announce = claim.announce_pending;
+			claim.announce_pending = false;
+			K_SPINLOCK_BREAK;
+		}
+
+		if (claim.state != NAME_PROBING) {
+			K_SPINLOCK_BREAK;
+		}
+
+		if (claim.probes_sent >= NAME_PROBE_COUNT) {
+			claim.state = NAME_CLAIMED;
+			claim.held_suffix = claim.suffix;
+			claimed = true;
+		} else {
+			claim.probes_sent++;
+			k_work_reschedule(&claim_work, K_MSEC(NAME_PROBE_INTERVAL_MS));
+		}
+	}
+
+	if (goodbye_suffix != 0U) {
+		send_goodbye(goodbye_suffix);
+	}
+
+	format_label(label, sizeof(label), round.suffix);
+
+	if (announce) {
+		send_announcement(&round, label);
+		return;
+	}
+
+	if (round.state != NAME_PROBING) {
+		return;
+	}
+
+	if (claimed) {
+		send_announcement(&round, label);
+		NET_INFO("mDNS: claimed %s.local", label);
+		return;
+	}
+
+	probe_round(&round, label);
+}
+
+static void name_if_up_handler(uint64_t mgmt_event, struct net_if *iface, void *info,
+			       size_t info_length, void *user_data)
+{
+	ARG_UNUSED(mgmt_event);
+	ARG_UNUSED(info);
+	ARG_UNUSED(info_length);
+	ARG_UNUSED(user_data);
+
+	if (mdns_iface_is_enabled(iface)) {
+		name_probe_start();
+	}
+}
+
+static void name_address_handler(uint64_t mgmt_event, struct net_if *iface, void *info,
+				 size_t info_length, void *user_data)
+{
+	ARG_UNUSED(mgmt_event);
+	ARG_UNUSED(info);
+	ARG_UNUSED(info_length);
+	ARG_UNUSED(user_data);
+
+	if (mdns_iface_is_enabled(iface)) {
+		name_addresses_changed();
+	}
+}
+
+NET_MGMT_REGISTER_EVENT_HANDLER(mdns_name_if_events, NET_EVENT_IF_UP, name_if_up_handler, NULL);
+/* One handler for each event: IPv4 and IPv6 events are of different layers. */
+NET_MGMT_REGISTER_EVENT_HANDLER(mdns_name_v4_events, NET_EVENT_IPV4_ADDR_ADD,
+				name_address_handler, NULL);
+NET_MGMT_REGISTER_EVENT_HANDLER(mdns_name_v6_events, NET_EVENT_IPV6_DAD_SUCCEED,
+				name_address_handler, NULL);
+
+#else /* CONFIG_MDNS_RESPONDER_SHARED_NAME_PROBE */
+
+struct claim_snapshot {
+	int unused;
+};
+
+static inline void name_probe_start(void)
+{
+}
+
+static inline void name_listeners_ready(void)
+{
+}
+
+static inline enum name_state name_query_state(const char *name, const char *suffix,
+					       struct claim_snapshot *snapshot)
+{
+	ARG_UNUSED(name);
+	ARG_UNUSED(suffix);
+	ARG_UNUSED(snapshot);
+
+	return NAME_IDLE;
+}
+
+static inline void handle_name_response(const uint8_t *msg, size_t len)
+{
+	ARG_UNUSED(msg);
+	ARG_UNUSED(len);
+}
+
+static inline void handle_name_probe_tie(const uint8_t *msg, size_t len, size_t pos,
+					 struct net_if *iface, const struct claim_snapshot *seen)
+{
+	ARG_UNUSED(msg);
+	ARG_UNUSED(len);
+	ARG_UNUSED(pos);
+	ARG_UNUSED(iface);
+	ARG_UNUSED(seen);
+}
+
+#endif /* CONFIG_MDNS_RESPONDER_SHARED_NAME_PROBE */
+
 static int dns_read(int sock,
 		    struct net_buf *dns_data,
 		    size_t len,
@@ -963,11 +2042,20 @@ static int dns_read(int sock,
 	struct net_buf *result;
 	struct dns_msg_t dns_msg;
 	uint16_t dns_id = 0U;
+	struct claim_snapshot probed_name = {0};
+	bool probed_name_queried = false;
 	int data_len;
 	int queries;
 	int ret;
 
 	data_len = MIN(len, MDNS_RESOLVER_BUF_SIZE);
+
+	/* Responses are of no interest except the ones that name our shared name. */
+	if (IS_ENABLED(CONFIG_MDNS_RESPONDER_SHARED_NAME_PROBE) &&
+	    data_len >= DNS_MSG_HEADER_SIZE && dns_header_qr(dns_data->data) == DNS_RESPONSE) {
+		handle_name_response(dns_data->data, data_len);
+		return 0;
+	}
 
 	/* Store the DNS query name into a temporary net_buf, which will be
 	 * eventually used to send a response
@@ -1001,6 +2089,7 @@ static int dns_read(int sock,
 	do {
 		enum dns_rr_type qtype;
 		enum dns_class qclass;
+		enum name_state name_state;
 		uint8_t *lquery;
 
 		(void)memset(result->data, 0, net_buf_tailroom(result));
@@ -1021,6 +2110,10 @@ static int dns_read(int sock,
 			dns_qtype_to_str(qtype), "IN",
 			result->data, ret);
 
+		name_state = IS_ENABLED(CONFIG_MDNS_RESPONDER_SHARED_NAME_PROBE)
+				     ? name_query_state(result->data, lquery, &probed_name)
+				     : NAME_IDLE;
+
 		/* If the query matches to our hostname, then send reply.
 		 * We skip the first dot, and make sure there is dot after
 		 * matching hostname.
@@ -1032,13 +2125,20 @@ static int dns_read(int sock,
 				family == NET_AF_INET ? "IPv4" : "IPv6", "query",
 				hostname, ".local");
 			send_response(sock, family, src_addr, addrlen,
-				      result, qtype, recv_if, false, dns_id);
-		} else if (is_shared_name(result->data, lquery)) {
+				      result, qtype, recv_if, ANSWER_OWN, dns_id);
+		} else if (name_state == NAME_CLAIMED) {
+			/* A probe for it too: the answer defends the name, RFC 6762 8.1. */
+			send_response(sock, family, src_addr, addrlen,
+				      result, qtype, recv_if, ANSWER_CLAIMED, dns_id);
+		} else if (name_state == NAME_PROBING) {
+			probed_name_queried = true;
+		} else if (!IS_ENABLED(CONFIG_MDNS_RESPONDER_SHARED_NAME_PROBE) &&
+			   is_shared_name(result->data, lquery)) {
 			NET_DBG("%s %s %s to our shared name %s%s", "mDNS",
 				family == NET_AF_INET ? "IPv4" : "IPv6", "query",
 				CONFIG_MDNS_RESPONDER_SHARED_NAME, ".local");
 			send_response(sock, family, src_addr, addrlen,
-				      result, qtype, recv_if, true, dns_id);
+				      result, qtype, recv_if, ANSWER_SHARED, dns_id);
 		} else if (IS_ENABLED(CONFIG_MDNS_RESPONDER_DNS_SD) &&
 			   (qtype == DNS_RR_TYPE_PTR || qtype == DNS_RR_TYPE_SRV ||
 			    qtype == DNS_RR_TYPE_TXT)) {
@@ -1047,6 +2147,11 @@ static int dns_read(int sock,
 		}
 
 	} while (--queries);
+
+	if (probed_name_queried) {
+		handle_name_probe_tie(dns_msg.msg, data_len, dns_msg.query_offset, recv_if,
+				      &probed_name);
+	}
 
 	ret = 0;
 
@@ -2004,8 +3109,33 @@ static int init_listener(void)
 	return 0;
 }
 
+#if defined(CONFIG_NET_TEST) && defined(CONFIG_MDNS_RESPONDER_SHARED_NAME_PROBE)
+/* Test-only helper. Forget the claim and probe for the configured name from the start. */
+void mdns_test_restart_name_claim(void)
+{
+	(void)k_work_cancel_delayable(&claim_work);
+
+	K_SPINLOCK(&claim_lock) {
+		claim.suffix = 1U;
+		claim.conflicts = 0U;
+		claim.held_suffix = 0U;
+		claim.goodbye_suffix = 0U;
+		restart_round_locked(random_start_delay_ms());
+	}
+}
+
+/* Test-only helper. Whether the name is claimed. */
+bool mdns_test_name_is_claimed(void)
+{
+	struct claim_snapshot snapshot;
+
+	take_claim_snapshot(&snapshot);
+
+	return snapshot.state == NAME_CLAIMED;
+}
+#endif /* CONFIG_NET_TEST && CONFIG_MDNS_RESPONDER_SHARED_NAME_PROBE */
+
 #if defined(CONFIG_MDNS_RESPONDER_RUNTIME_IFACE_CONTROL)
-static K_MUTEX_DEFINE(reconfigure_lock);
 static void mdns_leave_groups_cb(struct net_if *iface, void *user_data);
 
 /* Tear down every listener socket and its dispatcher registration. The sockets
@@ -2022,8 +3152,8 @@ static void mdns_close_listeners(void)
 		}
 
 		(void)dns_dispatcher_unregister(&v6_ctx[i].dispatcher);
-		(void)zsock_close(sock);
 		v6_ctx[i].sock = -1;
+		(void)zsock_close(sock);
 
 		ARRAY_FOR_EACH(v6_ctx[i].fds, j) {
 			v6_ctx[i].fds[j].fd = -1;
@@ -2040,8 +3170,8 @@ static void mdns_close_listeners(void)
 		}
 
 		(void)dns_dispatcher_unregister(&v4_ctx[i].dispatcher);
-		(void)zsock_close(sock);
 		v4_ctx[i].sock = -1;
+		(void)zsock_close(sock);
 
 		ARRAY_FOR_EACH(v4_ctx[i].fds, j) {
 			v4_ctx[i].fds[j].fd = -1;
@@ -2179,6 +3309,13 @@ static void mdns_reconfigure_listeners(void)
 #endif
 #endif /* CONFIG_MDNS_RESPONDER_PROBE */
 
+	/* A round that is waiting is restarted after the sockets are open again; one that is
+	 * running waits for the lock in its send.
+	 */
+#if defined(CONFIG_MDNS_RESPONDER_SHARED_NAME_PROBE)
+	(void)k_work_cancel_delayable(&claim_work);
+#endif
+
 	mdns_close_listeners();
 
 	net_if_foreach(mdns_leave_groups_cb, NULL);
@@ -2187,6 +3324,7 @@ static void mdns_reconfigure_listeners(void)
 	(void)pre_init_listener();
 #endif
 	(void)init_listener();
+	name_probe_start();
 
 out:
 	k_mutex_unlock(&reconfigure_lock);
@@ -2646,6 +3784,8 @@ static int mdns_responder_init(void)
 	 * initial setup has run.
 	 */
 	mdns_mark_running(true);
+	name_listeners_ready();
+	name_probe_start();
 
 	return ret;
 #endif

@@ -122,6 +122,22 @@ static size_t responses_count;
  * is flagged as joined.
  */
 static int igmp_report_count;
+
+/* Scenario net.mdns.shared_name_probe: the queries (probes) the responder sends, kept apart
+ * from its responses, so that the other tests do not see them.
+ */
+#define MAX_PROBE_PKTS 24
+/* A copy of the DNS message: holding the packets would starve the TX pool. */
+struct probe_copy {
+	uint8_t dns[128];
+	size_t len;
+};
+static struct probe_copy probe_pkts[MAX_PROBE_PKTS];
+static size_t probe_count;
+#if defined(CONFIG_MDNS_RESPONDER_SHARED_NAME_PROBE)
+extern void mdns_test_restart_name_claim(void);
+extern bool mdns_test_name_is_claimed(void);
+#endif
 static struct service_info services[EXT_RECORDS_NUM];
 static struct dns_sd_rec records[EXT_RECORDS_NUM];
 
@@ -210,6 +226,26 @@ static void net_iface_init(struct net_if *iface)
 	net_if_flag_set(iface, NET_IF_IPV6_NO_ND);
 }
 
+/* Keeps a DNS query of the responder (QR bit clear) and says whether it was one. */
+static bool capture_dns_query(struct net_pkt *pkt)
+{
+	const uint8_t *dns = pkt->buffer->data + NET_IPV6UDPH_LEN;
+
+	if (pkt->buffer->len < NET_IPV6UDPH_LEN + DNS_MSG_HEADER_SIZE || (dns[2] & 0x80) != 0) {
+		return false;
+	}
+
+	if (probe_count < MAX_PROBE_PKTS) {
+		struct probe_copy *copy = &probe_pkts[probe_count++];
+
+		/* The message may span several fragments. */
+		copy->len = net_buf_linearize(copy->dns, sizeof(copy->dns), pkt->buffer,
+					      NET_IPV6UDPH_LEN, sizeof(copy->dns));
+	}
+
+	return true;
+}
+
 static int sender_iface(const struct device *dev, struct net_pkt *pkt)
 {
 	struct net_ipv6_hdr *hdr;
@@ -240,6 +276,11 @@ static int sender_iface(const struct device *dev, struct net_pkt *pkt)
 		 */
 		if (net_ipv6_addr_cmp_raw(hdr->dst, mdns_server_ipv6_addr) ||
 		    net_ipv6_addr_cmp_raw(hdr->dst, (const uint8_t *)&sender_ll_addr)) {
+			if (IS_ENABLED(CONFIG_MDNS_RESPONDER_SHARED_NAME_PROBE) &&
+			    capture_dns_query(pkt)) {
+				return 0;
+			}
+
 			/* Multi-homed test: grab the outgoing mDNS response separately. */
 			if (mh_capture_active && mh_response_pkt == NULL &&
 			    mh_mdns_udp_pkt(pkt)) {
@@ -400,9 +441,25 @@ static void free_ext_record(struct dns_sd_rec *rec)
 	}
 }
 
+/* The responder claims its shared name a second or so after the link came up and announces
+ * it, which a test must not mistake for the response it waits for.
+ */
+static void wait_for_name_claim_and_announcement(void)
+{
+#if defined(CONFIG_MDNS_RESPONDER_SHARED_NAME_PROBE)
+	for (int i = 0; i < 60 && !mdns_test_name_is_claimed(); i++) {
+		k_sleep(K_MSEC(50));
+	}
+
+	k_sleep(K_MSEC(100));
+#endif
+}
+
 static void before(void *d)
 {
 	ARG_UNUSED(d);
+
+	wait_for_name_claim_and_announcement();
 
 	responses_count = 0;
 	test_started = true;
@@ -420,6 +477,8 @@ static void cleanup(void *d)
 			response_pkts[i] = NULL;
 		}
 	}
+
+	probe_count = 0;
 
 	/* Clear semaphore counter */
 	while (k_sem_take(&wait_data, K_NO_WAIT) == 0) {
@@ -1603,9 +1662,11 @@ ZTEST(test_mdns_responder, test_multihomed_aaaa_on_recv_iface)
 
 /* Scenarios net.mdns.shared_name and net.mdns.skip_link_local. */
 
+/* With the probe the shared name is a unique one: the tests of the probe scenario cover it. */
 #define SKIP_UNLESS_SHARED_NAME()                                                                  \
 	do {                                                                                       \
-		if (sizeof(CONFIG_MDNS_RESPONDER_SHARED_NAME) == 1) {                              \
+		if (sizeof(CONFIG_MDNS_RESPONDER_SHARED_NAME) == 1 ||                              \
+		    IS_ENABLED(CONFIG_MDNS_RESPONDER_SHARED_NAME_PROBE)) {                         \
 			ztest_test_skip();                                                         \
 		}                                                                                  \
 	} while (0)
@@ -1735,6 +1796,652 @@ ZTEST(test_mdns_responder, test_link_local_kept_when_it_is_the_only_address)
 	ifaddr = net_if_ipv6_addr_add(iface1, &extra_addr, NET_ADDR_MANUAL, 0);
 	zassert_not_null(ifaddr, "Cannot restore the global address");
 	ifaddr->addr_state = NET_ADDR_PREFERRED;
+}
+
+
+/* Scenario net.mdns.shared_name_probe: the shared name is probed, claimed, defended and
+ * renamed on a conflict. A probe takes 0 to 250 ms to start, then three 250 ms steps.
+ */
+
+#define SKIP_UNLESS_NAME_PROBE() Z_TEST_SKIP_IFNDEF(CONFIG_MDNS_RESPONDER_SHARED_NAME_PROBE)
+#define CLAIM_TIMEOUT_MS 2500
+/* Three probes, each sent on both interfaces. */
+#define PROBES_PER_NAME 6
+#define CLAIMED_NAME_TTL 120U
+#define SETTLE_MS 30
+#define PROBE_ROUND_MS 1100
+
+/* Compares as lower than the addresses of iface1 (2001:db8:1::1, fe80::...) and as higher. */
+static const struct net_in6_addr other_low = { { { 0, 0, 0, 0, 0, 0, 0, 0,
+						   0, 0, 0, 0, 0, 0, 0, 1 } } };
+static const struct net_in6_addr other_high = { { { 0xff, 0xff, 0, 0, 0, 0, 0, 0,
+						    0, 0, 0, 0, 0, 0, 0, 1 } } };
+
+static void release_captured_packets(void)
+{
+	probe_count = 0;
+
+	for (size_t i = 0; i < responses_count; ++i) {
+		net_pkt_unref(response_pkts[i]);
+		response_pkts[i] = NULL;
+	}
+	responses_count = 0;
+
+	while (k_sem_take(&wait_data, K_NO_WAIT) == 0) {
+		/* drain */
+	}
+}
+
+static void restart_name_claim(void)
+{
+#if defined(CONFIG_MDNS_RESPONDER_SHARED_NAME_PROBE)
+	release_captured_packets();
+	mdns_test_restart_name_claim();
+#endif
+}
+
+static bool name_is_claimed(void)
+{
+#if defined(CONFIG_MDNS_RESPONDER_SHARED_NAME_PROBE)
+	return mdns_test_name_is_claimed();
+#else
+	return false;
+#endif
+}
+
+static void wait_for_claim(void)
+{
+#if defined(CONFIG_MDNS_RESPONDER_SHARED_NAME_PROBE)
+	for (int i = 0; i < CLAIM_TIMEOUT_MS / 50 && !mdns_test_name_is_claimed(); i++) {
+		k_sleep(K_MSEC(50));
+	}
+
+	zassert_true(mdns_test_name_is_claimed(), "The name was not claimed");
+	k_sleep(K_MSEC(50));
+#endif
+}
+
+static bool wait_for_probe_count(size_t count, int timeout_ms)
+{
+	for (int waited_ms = 0; probe_count < count && waited_ms < timeout_ms; waited_ms += 20) {
+		k_sleep(K_MSEC(20));
+	}
+
+	return probe_count >= count;
+}
+
+/* The label of the name that probe n asks about. */
+static void probe_label(size_t n, char *label, size_t size)
+{
+	const uint8_t *name = probe_pkts[n].dns + DNS_MSG_HEADER_SIZE;
+
+	zassert_true(name[0] < size, "Label too long");
+	memcpy(label, &name[1], name[0]);
+	label[name[0]] = '\0';
+}
+
+/* The class of the question of probe n, in host order. */
+static uint16_t probe_class(size_t n)
+{
+	const uint8_t *dns = probe_pkts[n].dns;
+	size_t pos = DNS_MSG_HEADER_SIZE;
+
+	while (dns[pos] != 0U) {
+		pos += 1U + dns[pos];
+	}
+
+	return sys_get_be16(&dns[pos + 1U + DNS_QTYPE_LEN]);
+}
+
+static bool wait_for_probe_of(const char *label, int timeout_ms)
+{
+	char seen[16];
+
+	for (int waited_ms = 0; waited_ms <= timeout_ms; waited_ms += 20) {
+		for (size_t i = 0; i < probe_count; i++) {
+			probe_label(i, seen, sizeof(seen));
+			if (strcmp(seen, label) == 0) {
+				return true;
+			}
+		}
+
+		k_sleep(K_MSEC(20));
+	}
+
+	return false;
+}
+
+/* Header, then "<label>.local" and type, class: the part both kinds of message start with. */
+static size_t put_question(uint8_t *buf, const char *label, uint16_t qtype, uint16_t qclass,
+			   uint16_t questions)
+{
+	size_t pos = DNS_MSG_HEADER_SIZE;
+
+	memset(buf, 0, DNS_MSG_HEADER_SIZE);
+	buf[5] = questions;
+	if (questions == 0) {
+		return pos;
+	}
+
+	buf[pos++] = strlen(label);
+	memcpy(&buf[pos], label, strlen(label));
+	pos += strlen(label);
+	buf[pos++] = 5;
+	memcpy(&buf[pos], "local", 5);
+	pos += 5;
+	buf[pos++] = 0;
+	sys_put_be16(qtype, &buf[pos]);
+	sys_put_be16(qclass, &buf[pos + 2]);
+
+	return pos + 4;
+}
+
+/* Type, class, TTL and rdata of an AAAA record, which follow its name. */
+static size_t put_aaaa_fields(uint8_t *buf, size_t pos, const struct net_in6_addr *addr,
+			      uint16_t class_)
+{
+	sys_put_be16(DNS_RR_TYPE_AAAA, &buf[pos]);
+	sys_put_be16(class_, &buf[pos + 2]);
+	sys_put_be32(120U, &buf[pos + 4]);
+	sys_put_be16(sizeof(*addr), &buf[pos + 8]);
+	memcpy(&buf[pos + 10], addr, sizeof(*addr));
+
+	return pos + 10 + sizeof(*addr);
+}
+
+/* A probe of another host: "<label>.local ANY" with its address in the authority section. */
+static void send_probe_of_other_host(const char *label, const struct net_in6_addr *addr)
+{
+	uint8_t msg[96];
+	size_t len = put_question(msg, label, DNS_RR_TYPE_ANY, DNS_CLASS_IN | DNS_CLASS_FLUSH, 1);
+
+	msg[9] = 1; /* one authority record */
+	/* The name of the record points at the question's, which starts behind the header. */
+	sys_put_be16(0xc000 | DNS_MSG_HEADER_SIZE, &msg[len]);
+	len = put_aaaa_fields(msg, len + DNS_POINTER_SIZE, addr, DNS_CLASS_IN);
+	send_msg(msg, len);
+}
+
+/* A response of another host that has the name: "<label>.local AAAA addr" with cache flush. */
+static void send_answer_with_ttl(const char *label, const struct net_in6_addr *addr, uint32_t ttl)
+{
+	uint8_t msg[96];
+	/* An answer has no question: the name stands at the start of the record. */
+	size_t len = put_question(msg, label, 0, 0, 1) - DNS_QTYPE_LEN - DNS_QCLASS_LEN;
+
+	msg[5] = 0;
+	msg[7] = 1; /* one answer */
+	msg[2] = 0x84; /* response, authoritative */
+	len = put_aaaa_fields(msg, len, addr, DNS_CLASS_IN | DNS_CLASS_FLUSH);
+	/* The TTL follows the name (a pointer-free name ends where the fixed fields start). */
+	sys_put_be32(ttl, &msg[len - sizeof(*addr) - DNS_RDLENGTH_LEN - DNS_TTL_LEN]);
+	send_msg(msg, len);
+}
+
+static void send_answer_of_other_host(const char *label, const struct net_in6_addr *addr)
+{
+	send_answer_with_ttl(label, addr, 120U);
+}
+
+/* A response of another host that has the name: "<label>.local A addr" with cache flush. */
+static void send_a_answer_of_host(const char *label, const struct net_in_addr *addr)
+{
+	uint8_t msg[96];
+	size_t len = put_question(msg, label, 0, 0, 1) - DNS_QTYPE_LEN - DNS_QCLASS_LEN;
+
+	msg[5] = 0;
+	msg[7] = 1;
+	msg[2] = 0x84;
+	sys_put_be16(DNS_RR_TYPE_A, &msg[len]);
+	sys_put_be16(DNS_CLASS_IN | DNS_CLASS_FLUSH, &msg[len + 2]);
+	sys_put_be32(120U, &msg[len + 4]);
+	sys_put_be16(sizeof(*addr), &msg[len + 8]);
+	memcpy(&msg[len + 10], addr, sizeof(*addr));
+	send_msg(msg, len + 10 + sizeof(*addr));
+}
+
+static bool name_is_answered(const char *label)
+{
+	release_captured_packets();
+	send_aaaa_query(label);
+
+	return k_sem_take(&wait_data, K_MSEC(150)) == 0;
+}
+
+ZTEST(test_mdns_responder, test_name_probe_three_probes_then_claim)
+{
+	char label[16];
+	struct dns_rr record;
+	struct net_in6_addr addr;
+
+	SKIP_UNLESS_NAME_PROBE();
+
+	restart_name_claim();
+	zassert_false(name_is_answered("zsdr"), "Answered while probing");
+	/* The restart of a claimed name says goodbye first: let it out before the count. */
+	k_sleep(K_MSEC(SETTLE_MS * 3));
+
+	restart_name_claim();
+	zassert_true(wait_for_probe_count(PROBES_PER_NAME, PROBE_ROUND_MS),
+		     "Fewer than three probes");
+	wait_for_claim();
+	k_sleep(K_MSEC(300));
+	zassert_equal(probe_count, PROBES_PER_NAME, "%zu probes", probe_count);
+
+	for (size_t i = 0; i < probe_count; i++) {
+		const uint8_t *dns = probe_pkts[i].dns;
+
+		probe_label(i, label, sizeof(label));
+		zassert_str_equal(label, "zsdr");
+		zassert_equal(sys_get_be16(&dns[4]), 1, "Not one question");
+		zassert_equal(probe_class(i) & DNS_CLASS_FLUSH, 0,
+			      "The probe asks for a unicast response, which never arrives");
+		zassert_true(sys_get_be16(&dns[8]) >= 1, "No records of ours in the probe");
+	}
+
+	/* The announcement, then answers: unique record, cache flush, the normal TTL. */
+	zassert_true(responses_count >= 1, "No announcement");
+	zassert_true(read_first_answer(response_pkts[0], &record, &addr) >= 1,
+		     "Empty announcement");
+	zassert_equal(net_ntohs(record.class_), DNS_CLASS_IN | DNS_CLASS_FLUSH);
+	zassert_equal(net_ntohl(record.ttl), CLAIMED_NAME_TTL);
+	release_captured_packets();
+	expect_answer_flags("zsdr", DNS_CLASS_IN | DNS_CLASS_FLUSH, CLAIMED_NAME_TTL);
+}
+
+ZTEST(test_mdns_responder, test_name_probe_conflict_takes_the_next_name)
+{
+	SKIP_UNLESS_NAME_PROBE();
+
+	restart_name_claim();
+	zassert_true(wait_for_probe_count(1, 400), "No probe");
+	send_answer_of_other_host("zsdr", &other_high);
+	zassert_true(wait_for_probe_of("zsdr-2", 1000), "Not probing zsdr-2");
+
+	send_answer_of_other_host("zsdr-2", &other_high);
+	zassert_true(wait_for_probe_of("zsdr-3", 1000), "Not probing zsdr-3");
+
+	wait_for_claim();
+	zassert_true(name_is_answered("zsdr-3"), "zsdr-3 not answered");
+	zassert_false(name_is_answered("zsdr-2"), "zsdr-2 answered");
+	zassert_false(name_is_answered("zsdr"), "zsdr answered");
+}
+
+ZTEST(test_mdns_responder, test_name_probe_own_packets_are_no_conflict)
+{
+	size_t own;
+
+	SKIP_UNLESS_NAME_PROBE();
+
+	restart_name_claim();
+	zassert_true(wait_for_probe_count(PROBES_PER_NAME / 3, 400), "No probe");
+
+	/* Packets go in on iface1: loop back the probe that offers its global address. */
+	for (own = 0; own < probe_count; own++) {
+		const uint8_t *data = probe_pkts[own].dns;
+		size_t size = probe_pkts[own].len;
+		bool found = false;
+
+		for (size_t at = 0; at + sizeof(extra_addr) <= size; at++) {
+			if (memcmp(&data[at], &extra_addr, sizeof(extra_addr)) == 0) {
+				found = true;
+				break;
+			}
+		}
+
+		if (found) {
+			break;
+		}
+	}
+	zassert_true(own < probe_count, "No probe of iface1");
+	send_msg(probe_pkts[own].dns, probe_pkts[own].len);
+	send_answer_of_other_host("zsdr", &extra_addr);
+
+	wait_for_claim();
+	zassert_equal(probe_count, PROBES_PER_NAME, "%zu probes: the name was probed again",
+		      probe_count);
+	zassert_true(name_is_answered("zsdr"), "zsdr not answered");
+}
+
+ZTEST(test_mdns_responder, test_name_probe_lost_tie_waits_then_renames)
+{
+	size_t probes;
+
+	SKIP_UNLESS_NAME_PROBE();
+
+	restart_name_claim();
+	zassert_true(wait_for_probe_count(1, 400), "No probe");
+	send_probe_of_other_host("zsdr", &other_high);
+	k_sleep(K_MSEC(100));
+	probes = probe_count;
+
+	k_sleep(K_MSEC(600));
+	zassert_equal(probe_count, probes, "Probed again within the second of waiting");
+	zassert_true(wait_for_probe_count(probes + 1, 700), "Did not probe again");
+
+	send_answer_of_other_host("zsdr", &other_high);
+	zassert_true(wait_for_probe_of("zsdr-2", 1000), "Not probing zsdr-2");
+}
+
+ZTEST(test_mdns_responder, test_name_probe_won_tie_goes_on)
+{
+	SKIP_UNLESS_NAME_PROBE();
+
+	restart_name_claim();
+	zassert_true(wait_for_probe_count(1, 400), "No probe");
+	send_probe_of_other_host("zsdr", &other_low);
+
+	wait_for_claim();
+	zassert_equal(probe_count, PROBES_PER_NAME, "%zu probes: the round was interrupted",
+		      probe_count);
+	zassert_true(name_is_answered("zsdr"), "zsdr not answered");
+}
+
+ZTEST(test_mdns_responder, test_name_probe_for_claimed_name_is_answered)
+{
+	struct dns_rr record;
+	struct net_in6_addr addr;
+
+	SKIP_UNLESS_NAME_PROBE();
+
+	restart_name_claim();
+	wait_for_claim();
+	release_captured_packets();
+
+	send_probe_of_other_host("zsdr", &other_low);
+	zassert_ok(k_sem_take(&wait_data, RESPONSE_TIMEOUT), "The probe was not answered");
+	zassert_true(read_first_answer(response_pkts[0], &record, &addr) >= 1, "No answer");
+	zassert_equal(net_ntohs(record.class_), DNS_CLASS_IN | DNS_CLASS_FLUSH);
+	zassert_equal(net_ntohl(record.ttl), CLAIMED_NAME_TTL);
+}
+
+ZTEST(test_mdns_responder, test_name_probe_conflict_after_claim_probes_then_renames)
+{
+	SKIP_UNLESS_NAME_PROBE();
+
+	restart_name_claim();
+	wait_for_claim();
+	release_captured_packets();
+
+	send_answer_of_other_host("zsdr", &other_high);
+	zassert_true(wait_for_probe_of("zsdr", 500), "Not probing the claimed name again");
+	zassert_false(name_is_answered("zsdr"), "Answered while probing again");
+
+	send_answer_of_other_host("zsdr", &other_high);
+	zassert_true(wait_for_probe_of("zsdr-2", 1000), "Not probing zsdr-2");
+	wait_for_claim();
+	zassert_true(name_is_answered("zsdr-2"), "zsdr-2 not answered");
+}
+
+ZTEST(test_mdns_responder, test_name_probe_link_up_probes_again)
+{
+	SKIP_UNLESS_NAME_PROBE();
+
+	restart_name_claim();
+	wait_for_claim();
+	release_captured_packets();
+
+	zassert_ok(net_if_down(iface1), "Cannot bring the interface down");
+	zassert_ok(net_if_up(iface1), "Cannot bring the interface back up");
+
+	zassert_true(wait_for_probe_count(3, PROBE_ROUND_MS + 400), "No new probes after link up");
+	wait_for_claim();
+	zassert_true(name_is_answered("zsdr"), "zsdr not answered");
+}
+
+#define ADDR_SLOTS 16
+#define RATE_LIMIT_CONFLICTS 15
+#define RATE_LIMIT_PENALTY_MS 5000
+
+static struct net_if *second_iface(void)
+{
+	return net_if_get_by_index(2);
+}
+
+static enum net_addr_state saved_states[ADDR_SLOTS];
+static size_t saved_count;
+static bool restore_states;
+
+static void swap_state(enum net_addr_state *state)
+{
+	size_t slot = saved_count++ % ADDR_SLOTS;
+
+	if (restore_states) {
+		*state = saved_states[slot];
+		return;
+	}
+
+	saved_states[slot] = *state;
+	*state = NET_ADDR_TENTATIVE;
+}
+
+static void swap_v6_state(struct net_if *iface, struct net_if_addr *ifaddr, void *user_data)
+{
+	swap_state(&ifaddr->addr_state);
+}
+
+static void swap_v4_state(struct net_if *iface, struct net_if_addr *ifaddr, void *user_data)
+{
+	swap_state(&ifaddr->addr_state);
+}
+
+/* Makes every address of both interfaces unanswerable, or gives the states back. */
+static void hide_addresses(bool restore)
+{
+	restore_states = restore;
+	saved_count = 0;
+	net_if_ipv6_addr_foreach(iface1, swap_v6_state, NULL);
+	net_if_ipv6_addr_foreach(second_iface(), swap_v6_state, NULL);
+	net_if_ipv4_addr_foreach(iface1, swap_v4_state, NULL);
+	net_if_ipv4_addr_foreach(second_iface(), swap_v4_state, NULL);
+}
+
+ZTEST(test_mdns_responder, test_name_probe_waits_for_an_address)
+{
+	SKIP_UNLESS_NAME_PROBE();
+
+	hide_addresses(false);
+	restart_name_claim();
+	k_sleep(K_MSEC(PROBE_ROUND_MS + 300));
+	hide_addresses(true);
+	zassert_equal(probe_count, 0, "%zu probes without an address", probe_count);
+	zassert_false(name_is_claimed(), "Claimed without an address");
+
+	net_mgmt_event_notify(NET_EVENT_IPV6_DAD_SUCCEED, iface1);
+	/* Sooner than the retry of a second: the event starts the round. */
+	zassert_true(wait_for_probe_count(1, 600), "The new address did not start the probe");
+	wait_for_claim();
+	zassert_true(name_is_answered("zsdr"), "zsdr not answered");
+}
+
+static bool probe_offers_ipv4(const struct net_in_addr *addr, size_t *index)
+{
+	for (size_t n = 0; n < probe_count; n++) {
+		for (size_t at = 0; at + sizeof(*addr) <= probe_pkts[n].len; at++) {
+			if (memcmp(&probe_pkts[n].dns[at], addr, sizeof(*addr)) == 0) {
+				*index = n;
+				return true;
+			}
+		}
+	}
+
+	return false;
+}
+
+ZTEST(test_mdns_responder, test_name_probe_address_replaced_is_no_conflict)
+{
+	struct net_in_addr link_local = { { { 169, 254, 7, 7 } } };
+	struct net_if_addr *ifaddr;
+	size_t own = 0;
+
+	SKIP_UNLESS_NAME_PROBE();
+
+	ifaddr = net_if_ipv4_addr_add(iface1, &link_local, NET_ADDR_MANUAL, 0);
+	zassert_not_null(ifaddr, "Cannot add the address");
+	ifaddr->addr_state = NET_ADDR_PREFERRED;
+	k_sleep(K_MSEC(SETTLE_MS));
+
+	restart_name_claim();
+	zassert_true(wait_for_probe_count(1, 400), "No probe");
+	zassert_true(probe_offers_ipv4(&link_local, &own), "The probe lacks the address");
+
+	/* A lease replaces the link-local address; the probe of ours comes back with it. */
+	zassert_true(net_if_ipv4_addr_rm(iface1, &link_local), "Cannot remove the address");
+	send_msg(probe_pkts[own].dns, probe_pkts[own].len);
+	send_a_answer_of_host("zsdr", &link_local);
+
+	wait_for_claim();
+	zassert_true(name_is_answered("zsdr"), "A packet of ours renamed the board");
+	zassert_false(wait_for_probe_of("zsdr-2", 200), "zsdr-2 is probed");
+}
+
+/* The first label of the name the response answers for. */
+static void response_label(struct net_pkt *pkt, char *label, size_t size)
+{
+	struct dns_header header;
+	uint8_t len;
+
+	net_pkt_cursor_init(pkt);
+	net_pkt_set_overwrite(pkt, true);
+	zassert_ok(net_pkt_skip(pkt, NET_IPV6UDPH_LEN), "net_pkt skip failed");
+	zassert_ok(net_pkt_read(pkt, &header, sizeof(header)), "net_pkt read failed");
+	zassert_ok(net_pkt_read(pkt, &len, sizeof(len)), "net_pkt read failed");
+	zassert_true(len < size, "Label too long");
+	zassert_ok(net_pkt_read(pkt, label, len), "net_pkt read failed");
+	label[len] = '\0';
+}
+
+/* Whether a TTL 0 answer for the name was sent. */
+static bool goodbye_was_sent(const char *name)
+{
+	for (size_t i = 0; i < responses_count; i++) {
+		struct dns_rr record;
+		struct net_in6_addr addr;
+		char label[16];
+
+		response_label(response_pkts[i], label, sizeof(label));
+		if (strcmp(label, name) != 0) {
+			continue;
+		}
+
+		if (read_first_answer(response_pkts[i], &record, &addr) >= 1 &&
+		    net_ntohl(record.ttl) == 0U) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+ZTEST(test_mdns_responder, test_name_probe_rename_sends_a_goodbye)
+{
+	SKIP_UNLESS_NAME_PROBE();
+
+	restart_name_claim();
+	wait_for_claim();
+	release_captured_packets();
+
+	/* The first conflict probes the claimed name again, the second one moves on. */
+	send_answer_of_other_host("zsdr", &other_high);
+	zassert_true(wait_for_probe_of("zsdr", 500), "Not probing the claimed name again");
+	zassert_false(goodbye_was_sent("zsdr"), "A goodbye for the name we probe again");
+
+	send_answer_of_other_host("zsdr", &other_high);
+	zassert_true(wait_for_probe_of("zsdr-2", 1000), "Not probing zsdr-2");
+	k_sleep(K_MSEC(300));
+	zassert_true(goodbye_was_sent("zsdr"), "No goodbye for the name we gave up");
+}
+
+ZTEST(test_mdns_responder, test_name_probe_second_conflict_keeps_the_pending_goodbye)
+{
+	SKIP_UNLESS_NAME_PROBE();
+
+	restart_name_claim();
+	wait_for_claim();
+	release_captured_packets();
+
+	/* Back to back, before the work item sends anything: zsdr is probed again, given up for
+	 * zsdr-2, and zsdr-2 is lost to the third conflict.
+	 */
+	send_answer_of_other_host("zsdr", &other_high);
+	send_answer_of_other_host("zsdr", &other_high);
+	send_answer_of_other_host("zsdr-2", &other_high);
+	zassert_true(wait_for_probe_of("zsdr-3", 1500), "Not probing zsdr-3");
+	k_sleep(K_MSEC(300));
+	zassert_true(goodbye_was_sent("zsdr"), "The conflicts dropped the goodbye for zsdr");
+}
+
+ZTEST(test_mdns_responder, test_name_probe_same_name_again_sends_no_goodbye)
+{
+	SKIP_UNLESS_NAME_PROBE();
+
+	restart_name_claim();
+	wait_for_claim();
+	release_captured_packets();
+
+	zassert_ok(net_if_down(iface1), "Cannot bring the interface down");
+	zassert_ok(net_if_up(iface1), "Cannot bring the interface back up");
+	zassert_true(wait_for_probe_count(3, PROBE_ROUND_MS + 400), "No new probes after link up");
+	wait_for_claim();
+	zassert_false(goodbye_was_sent("zsdr"), "A goodbye for the name we keep");
+}
+
+ZTEST(test_mdns_responder, test_name_probe_foreign_goodbye_is_no_conflict)
+{
+	SKIP_UNLESS_NAME_PROBE();
+
+	restart_name_claim();
+	zassert_true(wait_for_probe_count(1, 400), "No probe");
+
+	send_answer_with_ttl("zsdr", &other_high, 0U);
+	wait_for_claim();
+	zassert_true(name_is_answered("zsdr"), "A goodbye of another host renamed the board");
+	zassert_false(wait_for_probe_of("zsdr-2", 200), "zsdr-2 is probed");
+}
+
+ZTEST(test_mdns_responder, test_name_probe_rate_limit_after_fifteen_conflicts)
+{
+	char label[16];
+
+	SKIP_UNLESS_NAME_PROBE();
+
+	restart_name_claim();
+	zassert_true(wait_for_probe_count(1, 400), "No probe");
+
+	for (int n = 1; n <= RATE_LIMIT_CONFLICTS; n++) {
+		if (n == 1) {
+			snprintk(label, sizeof(label), "zsdr");
+		} else {
+			snprintk(label, sizeof(label), "zsdr-%d", n);
+		}
+		send_answer_of_other_host(label, &other_high);
+		k_sleep(K_MSEC(SETTLE_MS));
+	}
+
+	release_captured_packets();
+	k_sleep(K_MSEC(RATE_LIMIT_PENALTY_MS - 1000));
+	zassert_equal(probe_count, 0, "Probed within the 5 s after the fifteenth conflict");
+	zassert_true(wait_for_probe_count(1, 1500 + 400), "No probe after the wait");
+}
+
+ZTEST(test_mdns_responder, test_name_probe_link_down_while_probing)
+{
+	SKIP_UNLESS_NAME_PROBE();
+
+	restart_name_claim();
+	zassert_true(wait_for_probe_count(1, 400), "No probe");
+
+	zassert_ok(net_if_down(iface1), "Cannot bring the interface down");
+	zassert_ok(net_if_down(second_iface()), "Cannot bring the second interface down");
+	release_captured_packets();
+	k_sleep(K_MSEC(PROBE_ROUND_MS + 300));
+	zassert_false(name_is_claimed(), "Claimed with the link down");
+	zassert_equal(probe_count, 0, "%zu probes went out with the link down", probe_count);
+
+	zassert_ok(net_if_up(iface1), "Cannot bring the interface back up");
+	zassert_ok(net_if_up(second_iface()), "Cannot bring the second interface back up");
+	wait_for_claim();
+	zassert_true(name_is_answered("zsdr"), "zsdr not answered");
 }
 
 ZTEST_SUITE(test_mdns_responder, NULL, test_setup, before, cleanup, NULL);

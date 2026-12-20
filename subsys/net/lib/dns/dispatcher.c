@@ -135,6 +135,19 @@ static int dns_dispatch(struct dns_socket_dispatcher *dispatcher,
 			 */
 			ret = -ENOENT;
 		}
+
+		/* The responder looks at answers too when it probes its name. */
+		if (IS_ENABLED(CONFIG_MDNS_RESPONDER_SHARED_NAME_PROBE)) {
+			struct dns_socket_dispatcher *responder =
+				dispatcher->type == DNS_SOCKET_RESPONDER ? dispatcher : pair;
+
+			if (responder != NULL && responder->type == DNS_SOCKET_RESPONDER) {
+				int responder_ret = responder->cb(responder, sock, addr, addrlen,
+								  dns_data, data_len);
+
+				ret = ret == -ENOENT ? responder_ret : ret;
+			}
+		}
 	}
 
 done:
