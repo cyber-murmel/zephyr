@@ -4156,6 +4156,25 @@ uint32_t net_if_ipv6_calc_reachable_time(struct net_if_ipv6 *ipv6)
 	return min_reachable + sys_rand32_get() % spread;
 }
 
+#if defined(CONFIG_NET_IPV6_ND)
+/* A link that comes up again gets the full number of router solicitations. */
+static void iface_ipv6_reset_rs_count(struct net_if *iface)
+{
+	net_if_lock(iface);
+
+	if (iface->config.ip.ipv6 != NULL) {
+		iface->config.ip.ipv6->rs_count = 0;
+	}
+
+	net_if_unlock(iface);
+}
+#else
+static inline void iface_ipv6_reset_rs_count(struct net_if *iface)
+{
+	ARG_UNUSED(iface);
+}
+#endif /* CONFIG_NET_IPV6_ND */
+
 static void iface_ipv6_start(struct net_if *iface)
 {
 	if (!net_if_flag_is_set(iface, NET_IF_IPV6) ||
@@ -4175,6 +4194,7 @@ static void iface_ipv6_start(struct net_if *iface)
 		iface_ipv6_lladdr_add(iface);
 	}
 
+	iface_ipv6_reset_rs_count(iface);
 	net_if_start_rs(iface);
 }
 
