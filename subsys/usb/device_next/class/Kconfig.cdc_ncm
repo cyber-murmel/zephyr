@@ -56,6 +56,16 @@ config USBD_CDC_NCM_TX_TIMEOUT_MS
 	  the bulk IN endpoint cannot block the sending thread for good.
 	  0 waits without a limit.
 
+config USBD_CDC_NCM_FAST
+	bool "Fast send and receive path for frames made by the application"
+	depends on USBD_CDC_NCM_SEND_MAX_DGRAM_PER_NTB > 1
+	help
+	  Adds usbd_cdc_ncm_send_frames() and usbd_cdc_ncm_fast_set() (usbd_cdc_ncm_fast.h):
+	  frames of two pieces are copied into the IN NTB without a net_pkt, and a hook sees
+	  the datagrams of the OUT NTBs before the network stack does. usbd_cdc_ncm_tx_free()
+	  tells how many frames fit now. Costs one mutex and
+	  three pointers per device.
+
 config USBD_CDC_NCM_SUPPORT_NTB32
 	bool "Support NTB32 format"
 	help

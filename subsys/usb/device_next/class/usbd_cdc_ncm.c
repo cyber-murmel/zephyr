@@ -14,6 +14,7 @@
 #include <zephyr/usb/usbd.h>
 #include <zephyr/usb/usb_ch9.h>
 #include <zephyr/usb/class/usb_cdc.h>
+#include <zephyr/usb/class/usbd_cdc_ncm_fast.h>
 #include <zephyr/drivers/usb/udc.h>
 
 #include <zephyr/logging/log.h>
@@ -248,7 +249,21 @@ struct cdc_ncm_eth_data {
 	struct k_sem sync_sem;
 
 	struct k_work_delayable notif_work;
+
+#ifdef CONFIG_USBD_CDC_NCM_FAST
+	/* Held while a fast path callback runs, so removing them waits for it. */
+	struct k_mutex fast_lock;
+	usbd_cdc_ncm_rx_hook_t rx_hook;
+	usbd_cdc_ncm_tx_ready_t tx_ready;
+	void *fast_user;
+#endif
 };
+
+#ifdef CONFIG_USBD_CDC_NCM_FAST
+#define CDC_NCM_FAST_INIT(n) .fast_lock = Z_MUTEX_INITIALIZER(eth_data_##n.fast_lock),
+#else
+#define CDC_NCM_FAST_INIT(n)
+#endif
 
 static uint8_t cdc_ncm_get_ctrl_if(struct cdc_ncm_eth_data *const data)
 {
@@ -519,6 +534,44 @@ static int check_frame(struct cdc_ncm_eth_data *data, struct net_buf *const buf)
 
 #define NET_PKT_ALLOC_TIMEOUT 100 /* ms */
 
+#ifdef CONFIG_USBD_CDC_NCM_FAST
+/* A datagram of an OUT NTB to the hook, if there is one. True if it claimed the frame. */
+static bool cdc_ncm_fast_rx(const struct device *dev, struct cdc_ncm_eth_data *const data,
+			    const uint8_t *frame, uint16_t len)
+{
+	bool claimed = false;
+
+	k_mutex_lock(&data->fast_lock, K_FOREVER);
+	if (data->rx_hook != NULL) {
+		claimed = data->rx_hook(dev, frame, len, data->fast_user);
+	}
+	k_mutex_unlock(&data->fast_lock);
+
+	return claimed;
+}
+
+static void cdc_ncm_fast_tx_ready(const struct device *dev,
+				  struct cdc_ncm_eth_data *const data)
+{
+	k_mutex_lock(&data->fast_lock, K_FOREVER);
+	if (data->tx_ready != NULL) {
+		data->tx_ready(dev, data->fast_user);
+	}
+	k_mutex_unlock(&data->fast_lock);
+}
+#else
+static inline bool cdc_ncm_fast_rx(const struct device *dev, struct cdc_ncm_eth_data *const data,
+				   const uint8_t *frame, uint16_t len)
+{
+	return false;
+}
+
+static inline void cdc_ncm_fast_tx_ready(const struct device *dev,
+					 struct cdc_ncm_eth_data *const data)
+{
+}
+#endif
+
 static int cdc_ncm_acl_out_cb(struct usbd_class_data *const c_data,
 			      struct net_buf *const buf, const int err)
 {
@@ -585,6 +638,10 @@ static int cdc_ncm_acl_out_cb(struct usbd_class_data *const c_data,
 		if (start == 0 || len == 0) {
 			LOG_DBG("Terminating zero datagram %u", i);
 			break;
+		}
+
+		if (cdc_ncm_fast_rx(dev, data, ntb->data + start, len)) {
+			continue;
 		}
 
 		pkt = net_pkt_rx_alloc_with_buffer(data->iface, len, NET_AF_UNSPEC, 0, K_FOREVER);
@@ -788,6 +845,7 @@ static int usbd_cdc_ncm_request(struct usbd_class_data *const c_data,
 		(void)cdc_ncm_tx_kick(c_data, data);
 		k_mutex_unlock(&data->tx_lock);
 		k_sem_give(&data->sync_sem);
+		cdc_ncm_fast_tx_ready(dev, data);
 		return 0;
 	}
 
@@ -1251,6 +1309,128 @@ out:
 	return ret;
 }
 
+#ifdef CONFIG_USBD_CDC_NCM_FAST
+BUILD_ASSERT(CDC_NCM_SEND_MAX_DATAGRAMS_PER_NTB > 1,
+	     "the fast send needs an IN NTB for more than one datagram");
+
+/* Append the frame as cdc_ncm_ntb_append() does, from two pieces. */
+static void cdc_ncm_ntb_append_frame(struct cdc_ncm_eth_data *const data,
+				     const struct usbd_cdc_ncm_frame *const frame)
+{
+	struct net_buf *buf = data->tx_ntb;
+	union send_ntb *ntb = (union send_ntb *)buf->data;
+	const uint16_t start = ROUND_UP(buf->len, CDC_NCM_ALIGNMENT);
+	const uint16_t len = frame->l1 + frame->l2;
+
+	memset(net_buf_add(buf, start - buf->len), 0, start - buf->len);
+	memcpy(net_buf_add(buf, frame->l1), frame->b1, frame->l1);
+	if (frame->l2 != 0U) {
+		memcpy(net_buf_add(buf, frame->l2), frame->b2, frame->l2);
+	}
+
+	ntb->ndp_datagram[data->tx_count].wDatagramIndex = sys_cpu_to_le16(start);
+	ntb->ndp_datagram[data->tx_count].wDatagramLength = sys_cpu_to_le16(len);
+	data->tx_count++;
+}
+
+int usbd_cdc_ncm_send_frames(const struct device *dev, const struct usbd_cdc_ncm_frame *frames,
+			     unsigned int n)
+{
+	struct cdc_ncm_eth_data *const data = dev->data;
+	struct usbd_class_data *c_data = data->c_data;
+	unsigned int taken = 0U;
+	int ret = 0;
+
+	if (!atomic_test_bit(&data->state, CDC_NCM_DATA_IFACE_ENABLED) ||
+	    !atomic_test_bit(&data->state, CDC_NCM_IFACE_UP)) {
+		return -EACCES;
+	}
+
+	k_mutex_lock(&data->tx_lock, K_FOREVER);
+	while (taken < n) {
+		const size_t len = (size_t)frames[taken].l1 + frames[taken].l2;
+
+		if (len > NET_ETH_MAX_FRAME_SIZE) {
+			ret = taken == 0U ? -EMSGSIZE : 0;
+			break;
+		}
+		if (data->tx_ntb == NULL) {
+			data->tx_ntb = cdc_ncm_ntb_alloc(c_data, data);
+			if (data->tx_ntb == NULL) {
+				break;
+			}
+		}
+		if (!cdc_ncm_ntb_fits(data, len)) {
+			if (data->tx_busy) {
+				break;
+			}
+			if (cdc_ncm_tx_kick(c_data, data) != 0) {
+				ret = taken == 0U ? -EACCES : 0;
+				break;
+			}
+			continue;
+		}
+		cdc_ncm_ntb_append_frame(data, &frames[taken]);
+		taken++;
+	}
+	/* Immediately if idle, else on completion of the one in flight. */
+	if (cdc_ncm_tx_kick(c_data, data) != 0 && taken == 0U) {
+		ret = -EACCES;
+	}
+	k_mutex_unlock(&data->tx_lock);
+
+	return ret < 0 ? ret : (int)taken;
+}
+
+unsigned int usbd_cdc_ncm_tx_free(const struct device *dev)
+{
+	struct cdc_ncm_eth_data *const data = dev->data;
+	const size_t slot = ROUND_UP(NET_ETH_MAX_FRAME_SIZE, CDC_NCM_ALIGNMENT);
+	size_t used = sizeof(struct nth16) + sizeof(struct ndp16) +
+		      (CDC_NCM_SEND_MAX_DATAGRAMS_PER_NTB + 1) * sizeof(struct ndp16_datagram);
+	unsigned int count = 0U;
+
+	k_mutex_lock(&data->tx_lock, K_FOREVER);
+	if (data->tx_ntb != NULL) {
+		used = data->tx_ntb->len;
+		count = data->tx_count;
+	} else {
+		/* An empty NTB is only free when the pool has one: try it (the lock keeps others off). */
+		struct net_buf *probe = cdc_ncm_buf_alloc(cdc_ncm_get_bulk_in(data->c_data));
+
+		if (probe == NULL) {
+			k_mutex_unlock(&data->tx_lock);
+			return 0U;
+		}
+		net_buf_unref(probe);
+	}
+	k_mutex_unlock(&data->tx_lock);
+
+	return MIN(CDC_NCM_SEND_MAX_DATAGRAMS_PER_NTB - count,
+		   (CDC_NCM_SEND_NTB_MAX_SIZE - ROUND_UP(used, CDC_NCM_ALIGNMENT)) / slot);
+}
+
+int usbd_cdc_ncm_fast_set(const struct device *dev, usbd_cdc_ncm_rx_hook_t rx_hook,
+			  usbd_cdc_ncm_tx_ready_t tx_ready, void *user)
+{
+	struct cdc_ncm_eth_data *const data = dev->data;
+	const bool set = rx_hook != NULL || tx_ready != NULL;
+	int ret = 0;
+
+	k_mutex_lock(&data->fast_lock, K_FOREVER);
+	if (set && (data->rx_hook != NULL || data->tx_ready != NULL)) {
+		ret = -EBUSY;
+	} else {
+		data->rx_hook = rx_hook;
+		data->tx_ready = tx_ready;
+		data->fast_user = user;
+	}
+	k_mutex_unlock(&data->fast_lock);
+
+	return ret;
+}
+#endif /* CONFIG_USBD_CDC_NCM_FAST */
+
 static int cdc_ncm_set_config(const struct device *dev,
 			      struct net_if *iface __unused,
 			      const enum ethernet_config_type type,
@@ -1552,6 +1732,7 @@ const static struct usb_desc_header *const cdc_ncm_hs_desc_##n[] = {		\
 		.mac_addr = DT_INST_PROP_OR(n, local_mac_address, {0}),		\
 		.tx_lock = Z_MUTEX_INITIALIZER(eth_data_##n.tx_lock),		\
 		.sync_sem = Z_SEM_INITIALIZER(eth_data_##n.sync_sem, 0, 1),	\
+		CDC_NCM_FAST_INIT(n)						\
 		.mac_desc_data = &mac_desc_data_##n,				\
 		.desc = &cdc_ncm_desc_##n,					\
 		.fs_desc = cdc_ncm_fs_desc_##n,					\
