@@ -446,6 +446,9 @@ fail:
 	return -EINVAL;
 }
 
+/* Shift of the window scale option in the last segment read by read_tcp_options(), -1 if none. */
+static int rx_wscale = -1;
+
 /*
  * Walk the option list of a received segment. Reports whether SACK permitted
  * was offered, and the edges of the first SACK block if one is present.
@@ -459,6 +462,7 @@ static int read_tcp_options(struct net_pkt *pkt, struct tcphdr *th,
 	int ret;
 
 	*sack_perm = false;
+	rx_wscale = -1;
 	if (left != NULL) {
 		*left = 0;
 		*right = 0;
@@ -512,6 +516,8 @@ static int read_tcp_options(struct net_pkt *pkt, struct tcphdr *th,
 
 		if (kind == NET_TCP_SACK_PERM_OPT && opt_len == 2) {
 			*sack_perm = true;
+		} else if (kind == NET_TCP_WINDOW_SCALE_OPT && opt_len == 3) {
+			rx_wscale = opts[i + 2];
 		} else if (kind == NET_TCP_SACK_OPT && left != NULL &&
 			   opt_len >= 2 + 8) {
 			*left = net_ntohl(UNALIGNED_GET(
@@ -600,6 +606,9 @@ static int tester_send(const struct device *dev, struct net_pkt *pkt)
 				      IS_ENABLED(CONFIG_NET_TCP_SACK),
 				      "SACK permitted in the SYN does not "
 				      "match CONFIG_NET_TCP_SACK");
+			zassert_equal(rx_wscale,
+				      IS_ENABLED(CONFIG_NET_TCP_WINDOW_SCALE) ? 0 : -1,
+				      "window scale in the SYN is %d", rx_wscale);
 		}
 		handle_client_test(net_pkt_family(pkt), &th);
 		break;
@@ -617,11 +626,25 @@ static int tester_send(const struct device *dev, struct net_pkt *pkt)
 				      IS_ENABLED(CONFIG_NET_TCP_SACK),
 				      "SACK permitted in the SYN-ACK does not "
 				      "match CONFIG_NET_TCP_SACK");
+			/* The peer offered window scale; we answer with our own
+			 * shift 0 only when we honour the peer's.
+			 */
+			zassert_equal(rx_wscale,
+				      IS_ENABLED(CONFIG_NET_TCP_WINDOW_SCALE) ? 0 : -1,
+				      "window scale in the SYN-ACK is %d", rx_wscale);
 		}
 		handle_server_test(net_pkt_family(pkt), &th);
 		break;
 	case TEST_SERVER_IPV4:
 	case TEST_SERVER_IPV6:
+		if ((th.th_flags & SYN) && (th.th_flags & ACK)) {
+			bool sack_perm;
+
+			zassert_ok(read_tcp_options(pkt, &th, &sack_perm, NULL, NULL),
+				   "Cannot read TCP options");
+			zassert_equal(rx_wscale, -1,
+				      "window scale in the SYN-ACK of a SYN without it");
+		}
 		handle_server_test(net_pkt_family(pkt), &th);
 		break;
 	case TEST_CLIENT_SYN_RESEND:
@@ -1015,6 +1038,25 @@ static void test_tcp_accept_cb(struct net_context *ctx,
 	test_sem_give();
 }
 
+/* Index of the window scale shift in tcp_options. */
+#define WSCALE_SHIFT_IDX 19
+
+/* The peer window of the connection after the handshake, the ACK of which carries the
+ * window NET_IPV6_MTU. A SYN that offered a window scale with @a shift is honoured only when
+ * CONFIG_NET_TCP_WINDOW_SCALE is on, at most 14 bits.
+ */
+static void check_window_scale(struct net_context *ctx, uint8_t shift, bool offered)
+{
+	struct tcp *conn = ctx->tcp;
+	uint8_t expect_shift = (offered && IS_ENABLED(CONFIG_NET_TCP_WINDOW_SCALE)) ?
+			       MIN(shift, 14U) : 0U;
+	uint32_t expect_win = MIN((uint32_t)NET_IPV6_MTU << expect_shift, conn->send_win_max);
+
+	zassert_equal(conn->peer_wscale, expect_shift, "peer_wscale %u", conn->peer_wscale);
+	zassert_equal(conn->send_win, expect_win, "send_win %u, expected %u",
+		      conn->send_win, expect_win);
+}
+
 /* Test case scenario IPv4
  *   Expect SYN
  *   send SYN ACK,
@@ -1066,6 +1108,9 @@ ZTEST(net_tcp, test_server_ipv4)
 	 */
 	test_sem_take(K_MSEC(100), __LINE__);
 
+	/* The SYN carried no window scale: nothing is scaled. */
+	check_window_scale(accepted_ctx, 0U, false);
+
 	/* Trigger the peer to send DATA  */
 	k_work_reschedule(&test_server, K_NO_WAIT);
 
@@ -1095,11 +1140,12 @@ ZTEST(net_tcp, test_server_ipv4)
  *   expect ACK.
  *   any failures cause test case to fail.
  */
-ZTEST(net_tcp, test_server_with_options_ipv4)
+static void test_server_with_options_ipv4(uint8_t shift)
 {
 	struct net_context *ctx;
 	int ret;
 
+	tcp_options[WSCALE_SHIFT_IDX] = shift;
 	t_state = T_SYN;
 	test_case_no = TEST_SERVER_WITH_OPTIONS_IPV4;
 	seq = ack = 0;
@@ -1135,6 +1181,8 @@ ZTEST(net_tcp, test_server_with_options_ipv4)
 	 */
 	test_sem_take(K_MSEC(100), __LINE__);
 
+	check_window_scale(accepted_ctx, shift, true);
+
 	/* Trigger the peer to send DATA  */
 	k_work_reschedule(&test_server, K_NO_WAIT);
 
@@ -1151,6 +1199,17 @@ ZTEST(net_tcp, test_server_with_options_ipv4)
 
 	net_context_put(ctx);
 	net_context_put(accepted_ctx);
+}
+
+ZTEST(net_tcp, test_server_with_options_ipv4_wscale)
+{
+	test_server_with_options_ipv4(7U);
+}
+
+/* RFC 7323 2.3: a shift above 14 is taken as 14. */
+ZTEST(net_tcp, test_server_with_options_ipv4_wscale_clamp)
+{
+	test_server_with_options_ipv4(15U);
 }
 
 /* Test case scenario IPv6

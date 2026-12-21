@@ -26,3 +26,11 @@ tests:
     extra_configs:
       - CONFIG_NET_BUF_DATA_SIZE=1536
       - CONFIG_NET_BUF_RX_COUNT=128
+  net.tcp.window_scale:
+    platform_allow:
+      - native_sim
+      - native_sim/native/64
+    extra_configs:
+      - CONFIG_NET_TCP_RECV_QUEUE_TIMEOUT=1000
+      - CONFIG_NET_TCP_WINDOW_SCALE=y
+      - CONFIG_NET_TCP_MAX_SEND_WINDOW_SIZE=1000000

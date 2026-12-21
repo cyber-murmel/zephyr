@@ -48,8 +48,8 @@ struct net_tcp_ext_ack {
 	uint32_t seq;
 	/** Acknowledgment number. */
 	uint32_t ack;
-	/** Window field, not scaled (the stack negotiates no window scale). */
-	uint16_t win;
+	/** Window of the peer in bytes: the window field shifted by the negotiated window scale. */
+	uint32_t win;
 	/** Payload length of the segment. */
 	uint16_t len;
 	/** TCP flags of the segment as received (FIN, SYN, RST, ACK, ...). */
@@ -128,8 +128,12 @@ struct net_tcp_ext_info {
 	uint32_t iss;
 	/** Maximum payload per segment (peer MSS capped by the interface). */
 	uint16_t mss;
-	/** Window last advertised by the peer. */
-	uint16_t peer_win;
+	/** Window last advertised by the peer in bytes (scaled). */
+	uint32_t peer_win;
+	/** Shift of the window field of the peer's segments (0 without window scale), for an owner
+	 * that parses segments itself: net_tcp_ext_ack::win is already scaled.
+	 */
+	uint8_t peer_wscale;
 	/** The peer sends SACK blocks (SACK permitted was negotiated). */
 	bool sack_perm;
 };
@@ -160,7 +164,7 @@ int net_tcp_ext_attach(struct net_context *context, struct net_tcp_ext *ext,
  * @retval -ENOENT No connection or nothing attached.
  * @retval -EBUSY snd_una differs from snd_nxt: data is still unacknowledged.
  */
-int net_tcp_ext_detach(struct net_context *context, uint16_t peer_win);
+int net_tcp_ext_detach(struct net_context *context, uint32_t peer_win);
 
 /**
  * @brief Tell the socket layer that the owner has room again after ops->queue returned -EAGAIN.

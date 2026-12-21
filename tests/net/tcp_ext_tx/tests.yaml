@@ -8,3 +8,10 @@ tests:
     platform_allow:
       - native_sim
       - native_sim/native/64
+  net.tcp.ext_tx.window_scale:
+    platform_allow:
+      - native_sim
+      - native_sim/native/64
+    extra_configs:
+      - CONFIG_NET_TCP_WINDOW_SCALE=y
+      - CONFIG_NET_TCP_MAX_SEND_WINDOW_SIZE=100000

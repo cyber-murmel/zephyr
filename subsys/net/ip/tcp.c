@@ -141,6 +141,11 @@ static inline bool tcp_sack_supported(void)
 	return IS_ENABLED(CONFIG_NET_TCP_SACK);
 }
 
+static inline bool tcp_window_scale_supported(void)
+{
+	return IS_ENABLED(CONFIG_NET_TCP_WINDOW_SCALE);
+}
+
 #if defined(CONFIG_NET_TCP_EXT_TX)
 static inline bool tcp_ext_attached(struct tcp *conn)
 {
@@ -1265,6 +1270,8 @@ static uint8_t *tcp_options_get(struct net_pkt *pkt, int tcp_options_len,
 	return buf;
 }
 
+#define TCP_WINDOW_SCALE_MAX 14
+
 static bool tcp_options_check(struct tcp_options *recv_options,
 			      struct net_pkt *pkt, ssize_t len)
 {
@@ -1320,7 +1327,8 @@ static bool tcp_options_check(struct tcp_options *recv_options,
 				goto end;
 			}
 
-			recv_options->window = opt;
+			/* RFC 7323 2.3: a shift above 14 is taken as 14 */
+			recv_options->window = MIN(options[2], TCP_WINDOW_SCALE_MAX);
 			recv_options->wnd_found = true;
 			break;
 		case NET_TCP_SACK_PERM_OPT:
@@ -1641,6 +1649,10 @@ static uint8_t tcp_send_options_len(struct tcp *conn)
 		len += NET_TCP_MSS_SIZE + 2;
 	}
 
+	if (conn->send_options.wnd_found) {
+		len += 1 + NET_TCP_WINDOW_SCALE_SIZE;
+	}
+
 	if (conn->send_options.sack_perm_found) {
 		len += 2 + NET_TCP_SACK_PERM_SIZE;
 	} else {
@@ -1692,6 +1704,32 @@ struct tcp_sack_perm_option {
 	uint8_t kind;
 	uint8_t len;
 } __packed;
+
+struct tcp_wscale_option {
+	uint8_t nop;
+	uint8_t kind;
+	uint8_t len;
+	uint8_t shift;
+} __packed;
+
+/* We only offer the option to be allowed to honour the peer's: our own shift is 0. */
+static int net_tcp_set_wscale_opt(struct net_pkt *pkt)
+{
+	NET_PKT_DATA_ACCESS_DEFINE(wscale_opt_access, struct tcp_wscale_option);
+	struct tcp_wscale_option *opt;
+
+	opt = net_pkt_get_data(pkt, &wscale_opt_access);
+	if (!opt) {
+		return -ENOBUFS;
+	}
+
+	opt->nop = NET_TCP_NOP_OPT;
+	opt->kind = NET_TCP_WINDOW_SCALE_OPT;
+	opt->len = NET_TCP_WINDOW_SCALE_SIZE;
+	opt->shift = 0;
+
+	return net_pkt_set_data(pkt, &wscale_opt_access);
+}
 
 static int net_tcp_set_sack_perm_opt(struct net_pkt *pkt)
 {
@@ -1855,6 +1893,14 @@ static int tcp_out_ext(struct tcp *conn, uint8_t flags, size_t data_len, uint32_
 
 	if (conn->send_options.mss_found) {
 		ret = net_tcp_set_mss_opt(conn, pkt);
+		if (ret < 0) {
+			tcp_pkt_unref(pkt);
+			goto out;
+		}
+	}
+
+	if (conn->send_options.wnd_found) {
+		ret = net_tcp_set_wscale_opt(pkt);
 		if (ret < 0) {
 			tcp_pkt_unref(pkt);
 			goto out;
@@ -3300,13 +3346,28 @@ static uint8_t tcp_ext_sack_get(struct net_pkt *pkt, size_t opts_len,
 	return n;
 }
 
+#endif /* CONFIG_NET_TCP_EXT_TX */
+
+/* The window of a SYN or SYN-ACK is never scaled (RFC 7323 2.2). */
+static uint32_t tcp_peer_window(struct tcp *conn, struct tcphdr *th)
+{
+	uint32_t win = net_ntohs(th_win(th));
+
+	if ((th_flags(th) & SYN) == 0) {
+		win <<= conn->peer_wscale;
+	}
+
+	return win;
+}
+
+#ifdef CONFIG_NET_TCP_EXT_TX
 static void tcp_ext_forward_ack(struct tcp *conn, struct net_pkt *pkt, struct tcphdr *th,
 				size_t len, size_t opts_len)
 {
 	struct net_tcp_ext_ack a = {
 		.seq = th_seq(th),
 		.ack = th_ack(th),
-		.win = net_ntohs(th_win(th)),
+		.win = tcp_peer_window(conn, th),
 		.len = (uint16_t)MIN(len, UINT16_MAX),
 		.flags = th_flags(th),
 	};
@@ -3490,7 +3551,7 @@ static enum net_verdict tcp_in(struct tcp *conn, struct net_pkt *pkt,
 	/* Both the seqnum and the acknum are valid, then do processing. */
 	/* An attached owner tracks the peer window itself (ops->ack). */
 	if (!tcp_ext_attached(conn)) {
-		conn->send_win = net_ntohs(th_win(th));
+		conn->send_win = tcp_peer_window(conn, th);
 		if (conn->send_win > conn->send_win_max) {
 			NET_DBG("[%p] Lowering send window from %u to %u",
 				conn, conn->send_win, conn->send_win_max);
@@ -3532,11 +3593,17 @@ static enum net_verdict tcp_in(struct tcp *conn, struct net_pkt *pkt,
 				tcp_sack_supported() &&
 				conn->recv_options.sack_perm_found;
 			conn->sack_perm = conn->send_options.sack_perm_found;
+			conn->send_options.wnd_found =
+				tcp_window_scale_supported() &&
+				conn->recv_options.wnd_found;
+			conn->peer_wscale = conn->send_options.wnd_found ?
+				conn->recv_options.window : 0;
 			conn->isn_peer = th_seq(th);
 			conn_ack(conn, th_seq(th) + 1); /* capture peer's isn */
 			tcp_out(conn, SYN | ACK);
 			conn->send_options.mss_found = false;
 			conn->send_options.sack_perm_found = false;
+			conn->send_options.wnd_found = false;
 			conn_seq(conn, + 1);
 			next = TCP_SYN_RECEIVED;
 
@@ -3651,6 +3718,9 @@ static enum net_verdict tcp_in(struct tcp *conn, struct net_pkt *pkt,
 			 */
 			conn->sack_perm = tcp_sack_supported() &&
 				conn->recv_options.sack_perm_found;
+			/* Scaling is on only if the SYN-ACK carries the option too. */
+			conn->peer_wscale = tcp_window_scale_supported() &&
+				conn->recv_options.wnd_found ? conn->recv_options.window : 0;
 			conn->isn_peer = th_seq(th);
 			conn_ack(conn, th_seq(th) + 1);
 			if (len) {
@@ -4477,6 +4547,7 @@ int net_tcp_ext_attach(struct net_context *context, struct net_tcp_ext *ext,
 		info->iss = conn->isn;
 		info->mss = conn_mss(conn);
 		info->peer_win = conn->send_win;
+		info->peer_wscale = conn->peer_wscale;
 		info->sack_perm = conn->sack_perm;
 	}
 
@@ -4485,7 +4556,7 @@ int net_tcp_ext_attach(struct net_context *context, struct net_tcp_ext *ext,
 	return ret;
 }
 
-int net_tcp_ext_detach(struct net_context *context, uint16_t peer_win)
+int net_tcp_ext_detach(struct net_context *context, uint32_t peer_win)
 {
 	struct tcp *conn = context != NULL ? context->tcp : NULL;
 	int ret = 0;
@@ -4580,6 +4651,7 @@ static int tcp_start_handshake(struct tcp *conn)
 	tcp_check_sock_options(conn);
 	conn->send_options.mss_found = true;
 	conn->send_options.sack_perm_found = tcp_sack_supported();
+	conn->send_options.wnd_found = tcp_window_scale_supported();
 	ret = tcp_out_ext(conn, SYN, 0 /* no data */, conn->seq);
 	if (ret < 0) {
 		k_mutex_unlock(&conn->lock);
@@ -4589,6 +4661,7 @@ static int tcp_start_handshake(struct tcp *conn)
 
 	conn->send_options.mss_found = false;
 	conn->send_options.sack_perm_found = false;
+	conn->send_options.wnd_found = false;
 	conn_seq(conn, + 1);
 	conn_state(conn, TCP_SYN_SENT);
 	tcp_conn_ref(conn);

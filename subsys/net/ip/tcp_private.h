@@ -118,7 +118,7 @@
 #define conn_send_data_dump(_conn)                                             \
 	({                                                                     \
 		NET_DBG("[%p] total=%zd, unacked_len=%d, "		       \
-			"send_win=%hu, mss=%hu",                               \
+			"send_win=%u, mss=%hu",                               \
 			(_conn), net_pkt_get_len(&(_conn)->send_data),         \
 			_conn->unacked_len, _conn->send_win,                   \
 			(uint16_t)conn_mss((_conn)));                          \
@@ -214,7 +214,7 @@ union tcp_endpoint {
 
 struct tcp_options {
 	uint16_t mss;
-	uint16_t window;
+	uint8_t window; /* window scale shift, at most 14 */
 	bool mss_found : 1;
 	bool wnd_found : 1;
 	bool sack_perm_found : 1;
@@ -310,8 +310,10 @@ struct tcp { /* TCP connection */
 	uint16_t recv_win_max;
 	uint16_t recv_win;
 	uint16_t recv_since_ack;
-	uint16_t send_win_max;
-	uint16_t send_win;
+	uint32_t send_win_max;
+	uint32_t send_win;
+	/* Shift applied to the window of every non-SYN segment of the peer (RFC 7323) */
+	uint8_t peer_wscale;
 #ifdef CONFIG_NET_TCP_RANDOMIZED_RTO
 	uint16_t rto;
 #endif

@@ -100,6 +100,7 @@ config NET_TCP_RETRY_COUNT
 config NET_TCP_MAX_SEND_WINDOW_SIZE
 	int "Maximum sending window size to use"
 	default 0
+	range 0 1073725440 if NET_TCP_WINDOW_SCALE
 	range 0 $(UINT16_MAX)
 	help
 	  This value affects how the TCP selects the maximum sending window
@@ -132,6 +133,19 @@ config NET_TCP_RECV_QUEUE_TIMEOUT
 	  queued (in this order), and then given to application when we receive
 	  SEQ 2. But if we receive SEQs 5,4,3,7 then the SEQ 7 is discarded
 	  because the list would not be sequential as number 6 is be missing.
+
+config NET_TCP_WINDOW_SCALE
+	bool "TCP window scale option (RFC 7323), peer window only"
+	help
+	  Honour the window scale option of the peer: the window of every
+	  segment but a SYN is the window field shifted by the shift count the
+	  peer sent in its SYN, so a sender is no longer limited to 65535 bytes
+	  in flight. Our own shift count is 0 (the windows we advertise stay
+	  unscaled), the option is offered in a SYN and answered in a SYN-ACK
+	  so that the peer is allowed to scale. Without the option from the
+	  peer nothing changes.
+
+	  Also lifts the limit of NET_TCP_MAX_SEND_WINDOW_SIZE above 65535.
 
 config NET_TCP_SACK
 	bool "Selective acknowledgment (SACK) of received data"

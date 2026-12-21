@@ -27,6 +27,10 @@ LOG_MODULE_REGISTER(net_test, CONFIG_NET_TCP_LOG_LEVEL);
 
 #define PEER_ISN 1000U
 #define PEER_WIN 8000U
+#define PEER_WSHIFT 3U
+
+/* The window the stack sees: scaled only when the stack honours the peer's window scale. */
+#define PEER_WIN_SEEN (IS_ENABLED(CONFIG_NET_TCP_WINDOW_SCALE) ? (PEER_WIN << PEER_WSHIFT) : PEER_WIN)
 
 static struct net_in_addr my_addr = { { { 192, 0, 2, 1 } } };
 static struct net_in_addr peer_addr = { { { 192, 0, 2, 2 } } };
@@ -288,7 +292,8 @@ static void before(void *fixture)
 	static const uint8_t syn_opts[] = {
 		0x02, 0x04, 0x05, 0xb4, /* MSS 1460 */
 		0x04, 0x02,             /* SACK permitted */
-		0x01, 0x01,             /* NOP NOP */
+		0x01, 0x03, 0x03, PEER_WSHIFT, /* NOP, window scale */
+		0x01, 0x01, 0x01, 0x01, /* NOP padding */
 	};
 
 	ARG_UNUSED(fixture);
@@ -386,8 +391,14 @@ ZTEST(net_tcp_ext_tx, test_attach)
 	zassert_equal(atomic_get(&ext.rcv_nxt), peer_seq);
 	zassert_true(atomic_get(&ext.rcv_wnd) > 0);
 	zassert_true(info.mss > 0 && info.mss <= 1460U, "mss %u", info.mss);
-	zassert_true(info.peer_win > 0 && info.peer_win <= PEER_WIN, "win %u", info.peer_win);
+	zassert_true(info.peer_win > 0 && info.peer_win <= PEER_WIN_SEEN, "win %u", info.peer_win);
 	zassert_true(info.sack_perm, "SACK permitted not negotiated");
+	if (IS_ENABLED(CONFIG_NET_TCP_WINDOW_SCALE)) {
+		zassert_equal(info.peer_win, PEER_WIN_SEEN, "win %u", info.peer_win);
+		zassert_equal(info.peer_wscale, PEER_WSHIFT);
+	} else {
+		zassert_equal(info.peer_wscale, 0U);
+	}
 	zassert_equal(info.iface, net_iface);
 	zassert_equal(info.local.ss_family, NET_AF_INET);
 	zassert_equal(net_ntohs(net_sin((struct net_sockaddr *)&info.local)->sin_port), MY_PORT);
@@ -412,7 +423,7 @@ ZTEST(net_tcp_ext_tx, test_ack_forward)
 	zassert_equal(n_ack, 1);
 	zassert_equal(last_ack.seq, peer_seq);
 	zassert_equal(last_ack.ack, base + 1000);
-	zassert_equal(last_ack.win, PEER_WIN);
+	zassert_equal(last_ack.win, PEER_WIN_SEEN);
 	zassert_equal(last_ack.len, 0);
 	zassert_equal(last_ack.flags, ACK);
 	zassert_equal(last_ack.nsack, 2);
