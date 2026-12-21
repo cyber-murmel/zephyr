@@ -981,6 +981,54 @@ int dns_sd_handle_ptr_query(struct net_if *iface, const struct dns_sd_rec *inst,
 	return offset;
 }
 
+int dns_sd_build_goodbye(const struct dns_sd_rec *inst, uint8_t *buf, uint16_t buf_size)
+{
+	/* RFC 6762 Section 10.1: the PTR, SRV and TXT records again with a TTL of zero, all in
+	 * the Answer section. No address records: the host itself stays.
+	 */
+	uint16_t instance_offset;
+	uint16_t service_offset;
+	uint16_t domain_offset;
+	uint16_t host_offset;
+	uint16_t offset = sizeof(struct dns_header);
+	struct dns_header *rsp = (struct dns_header *)buf;
+	int r;
+
+	memset(rsp, 0, sizeof(*rsp));
+
+	if (!rec_is_valid(inst)) {
+		return -EINVAL;
+	}
+
+	r = add_ptr_record(inst, 0, buf, offset, buf_size, &service_offset, &instance_offset,
+			   &domain_offset);
+	if (r < 0) {
+		return r;
+	}
+
+	offset += r;
+
+	r = add_txt_record(inst, 0, instance_offset, buf, offset, buf_size);
+	if (r < 0) {
+		return r;
+	}
+
+	offset += r;
+
+	r = add_srv_record(inst, 0, instance_offset, domain_offset, buf, offset, buf_size,
+			   &host_offset);
+	if (r < 0) {
+		return r;
+	}
+
+	offset += r;
+
+	rsp->flags = net_htons(BIT(15) | BIT(10));
+	rsp->ancount = net_htons(3);
+
+	return offset;
+}
+
 int dns_sd_handle_service_type_enum(const struct dns_sd_rec *inst, const struct net_in_addr *addr4,
 				    const struct net_in6_addr *addr6, uint8_t *buf,
 				    uint16_t buf_size)

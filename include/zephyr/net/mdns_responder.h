@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <zephyr/net/dns_sd.h>
 #include <zephyr/net/net_if.h>
+#include <zephyr/sys/util.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -36,6 +37,71 @@ extern "C" {
  * @return 0 for OK; -EINVAL for invalid parameters.
  */
 int mdns_responder_set_ext_records(const struct dns_sd_rec *records, size_t count);
+
+#if defined(CONFIG_MDNS_RESPONDER_DNS_SD) || defined(__DOXYGEN__)
+/**
+ * @brief Tell the network that a DNS-SD service is gone (goodbye).
+ *
+ * Sends the PTR, SRV and TXT records of @p rec with a TTL of zero (RFC 6762 Section 10.1) once
+ * on the socket of every interface and address family the responder listens on, so that
+ * caches drop the service now and not when the PTR record expires. No address records are
+ * sent: the host stays.
+ *
+ * The call sends from the caller's thread and does not use @p rec afterwards. Nothing is
+ * checked against the registered records or the bound ports, so @p rec may be a copy made
+ * before the service was closed, its port pointer pointing to the port the service had.
+ * The responder stops answering for a record with port 0, so close the service first and
+ * say goodbye after.
+ *
+ * @param rec The service as it was announced. The port it points to must not be 0.
+ *
+ * @retval 0 The goodbye went out on at least one socket.
+ * @retval -EINVAL @p rec is NULL or invalid, or its port is 0.
+ * @retval -ENETDOWN No listener socket could send it.
+ * @retval -ENOTSUP CONFIG_MDNS_RESPONDER_DNS_SD is not enabled.
+ */
+int mdns_responder_service_goodbye(const struct dns_sd_rec *rec);
+
+/**
+ * @brief Announce a DNS-SD service that opened.
+ *
+ * Sends the records of @p rec unsolicited (RFC 6762 Section 8.3): the PTR record with the SRV,
+ * TXT and address records in the Answer section, as a query for the service would get them,
+ * once on the socket of every interface and address family the responder listens on. The
+ * same packets follow once more after one second, from the system work queue.
+ *
+ * @p rec must stay valid until the repeat went out, so it must be a registered record. Only
+ * one repeat is kept: announcing a second service before the first one repeated takes the
+ * place of the first, which then gets no repeat. The port of @p rec must be open already,
+ * a record whose port is not bound is not advertised.
+ *
+ * An announcement that cannot go out now (-ENETDOWN: no listener or address yet, or the port
+ * is not bound yet) is not retried, but the responder announces every open record again
+ * whenever it announces its addresses.
+ *
+ * @param rec A registered record, with a port other than 0.
+ *
+ * @retval 0 The announcement went out on at least one socket.
+ * @retval -EINVAL @p rec is NULL or invalid, or its port is 0.
+ * @retval -ENETDOWN No listener socket could send it.
+ * @retval -ENOTSUP CONFIG_MDNS_RESPONDER_DNS_SD is not enabled.
+ */
+int mdns_responder_service_announce(const struct dns_sd_rec *rec);
+#else
+static inline int mdns_responder_service_goodbye(const struct dns_sd_rec *rec)
+{
+	ARG_UNUSED(rec);
+
+	return -ENOTSUP;
+}
+
+static inline int mdns_responder_service_announce(const struct dns_sd_rec *rec)
+{
+	ARG_UNUSED(rec);
+
+	return -ENOTSUP;
+}
+#endif /* CONFIG_MDNS_RESPONDER_DNS_SD || __DOXYGEN__ */
 
 #if defined(CONFIG_MDNS_RESPONDER_RUNTIME_IFACE_CONTROL) || defined(__DOXYGEN__)
 /**

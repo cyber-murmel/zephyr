@@ -417,6 +417,35 @@ ZTEST(test_mdns_responder_probe, test_announce_includes_dns_sd_records)
 		     responses_count);
 }
 
+/* The goodbye and the announcement of one service need the listeners; with the probe they come
+ * up in do_init_listener(), which used to leave the "ready" flag unset (-ENETDOWN for ever).
+ */
+ZTEST(test_mdns_responder_probe, test_service_goodbye_and_announce_work_after_the_probe)
+{
+	static const uint16_t svc_port = sys_cpu_to_be16(5353);
+	static const struct dns_sd_rec record = {
+		.instance = "zephyr",
+		.service = "_zephyr",
+		.proto = "_tcp",
+		.domain = "local",
+		.text = DNS_SD_EMPTY_TXT,
+		.text_size = sizeof(dns_sd_empty_txt),
+		.port = &svc_port,
+	};
+	int ret = -ENETDOWN;
+
+	zassert_ok(mdns_responder_set_ext_records(&record, 1),
+		   "Failed to register the external DNS-SD record");
+
+	for (int poll = 0; poll < PROBE_MAX_POLLS && ret == -ENETDOWN; poll++) {
+		k_sleep(RESPONSE_TIMEOUT);
+		ret = mdns_responder_service_goodbye(&record);
+	}
+
+	zassert_ok(ret, "No goodbye after the probe: %d", ret);
+	zassert_ok(mdns_responder_service_announce(&record), "No announcement after the probe");
+}
+
 /* Regression test for the "DHCP-bound announce races ahead of the RFC 6762
  * probe" bug: start_announce() (fired on NET_EVENT_IPV4_DHCP_BOUND) used to
  * set do_announce = true unconditionally and immediately, before the probe

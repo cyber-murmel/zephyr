@@ -1799,6 +1799,208 @@ ZTEST(test_mdns_responder, test_link_local_kept_when_it_is_the_only_address)
 }
 
 
+/* Goodbye and announcement of a DNS-SD service (RFC 6762 10.1 and 8.3). */
+
+#define SD_SRV_PORT 7777
+#define SD_RECORDS_MAX 8
+
+struct sd_record {
+	uint16_t type;
+	uint32_t ttl;
+	uint16_t port; /* SRV only, host order */
+};
+
+/* The answer records of the response, the first count that fit; returns the answer count. */
+static uint16_t read_sd_records(struct net_pkt *pkt, struct sd_record *records, size_t max)
+{
+	struct dns_header header;
+	uint16_t ancount;
+
+	/* The capture sees IPv6 only (sender_iface carries no IPv4 address). */
+	zassert_equal(net_pkt_family(pkt), NET_AF_INET6, "Not an IPv6 packet");
+	net_pkt_cursor_init(pkt);
+	net_pkt_set_overwrite(pkt, true);
+	zassert_ok(net_pkt_skip(pkt, NET_IPV6UDPH_LEN), "net_pkt skip failed");
+	zassert_ok(net_pkt_read(pkt, &header, sizeof(header)), "net_pkt read failed");
+	ancount = net_ntohs(header.ancount);
+
+	for (size_t i = 0; i < ancount && i < max; i++) {
+		struct dns_rr rr;
+		uint8_t rdata[64];
+		uint16_t rdlength;
+
+		skip_labels(pkt);
+		zassert_ok(net_pkt_read(pkt, &rr, sizeof(rr)), "net_pkt read failed");
+		rdlength = net_ntohs(rr.rdlength);
+		zassert_true(rdlength <= sizeof(rdata), "Record data too long");
+		zassert_ok(net_pkt_read(pkt, rdata, rdlength), "net_pkt read failed");
+
+		records[i].type = net_ntohs(rr.type);
+		records[i].ttl = net_ntohl(rr.ttl);
+		records[i].port = records[i].type == DNS_RR_TYPE_SRV ?
+				  sys_get_be16(&rdata[4]) : 0U;
+	}
+
+	return ancount;
+}
+
+static const struct sd_record *find_sd_record(const struct sd_record *records, size_t count,
+					      uint16_t type)
+{
+	for (size_t i = 0; i < count; i++) {
+		if (records[i].type == type) {
+			return &records[i];
+		}
+	}
+
+	return NULL;
+}
+
+/* Name announcements and answers share the capture: pick the packets with a PTR record. */
+static bool sd_packet(size_t index)
+{
+	struct sd_record records[SD_RECORDS_MAX];
+	uint16_t count = read_sd_records(response_pkts[index], records, SD_RECORDS_MAX);
+
+	return find_sd_record(records, MIN(count, SD_RECORDS_MAX), DNS_RR_TYPE_PTR) != NULL;
+}
+
+static size_t sd_packet_count(void)
+{
+	size_t count = 0;
+
+	for (size_t i = 0; i < responses_count; i++) {
+		count += sd_packet(i) ? 1 : 0;
+	}
+
+	return count;
+}
+
+ZTEST(test_mdns_responder, test_service_goodbye_has_ttl_zero_and_the_old_port)
+{
+	/* What a caller keeps after it closed the registered record: a copy with the old port. */
+	uint16_t old_port = net_htons(SD_SRV_PORT);
+	const struct dns_sd_rec copy = {
+		.instance = "zephyr",
+		.service = "_foo",
+		.proto = "_udp",
+		.domain = "local",
+		.text = "\x03k=v",
+		.text_size = 4,
+		.port = &old_port,
+	};
+
+	zassert_ok(mdns_responder_service_goodbye(&copy), "No goodbye sent");
+	k_sleep(K_MSEC(100));
+	zassert_true(sd_packet_count() >= 1, "Nothing on the wire");
+
+	for (size_t i = 0; i < responses_count; i++) {
+		struct sd_record records[SD_RECORDS_MAX];
+		const struct sd_record *srv;
+
+		if (!sd_packet(i)) {
+			continue;
+		}
+
+		zassert_equal(read_sd_records(response_pkts[i], records, SD_RECORDS_MAX), 3,
+			      "PTR, SRV and TXT, no address");
+		zassert_not_null(find_sd_record(records, 3, DNS_RR_TYPE_PTR), "No PTR");
+		zassert_not_null(find_sd_record(records, 3, DNS_RR_TYPE_TXT), "No TXT");
+		srv = find_sd_record(records, 3, DNS_RR_TYPE_SRV);
+		zassert_not_null(srv, "No SRV");
+		zassert_equal(srv->port, SD_SRV_PORT, "Not the port of the copy");
+
+		for (size_t j = 0; j < 3; j++) {
+			zassert_equal(records[j].ttl, 0U, "Record %zu has a TTL", j);
+		}
+	}
+}
+
+ZTEST(test_mdns_responder, test_service_goodbye_refuses_what_it_cannot_say)
+{
+	uint16_t closed = 0;
+	const struct dns_sd_rec rec = {
+		.instance = "zephyr",
+		.service = "_foo",
+		.proto = "_udp",
+		.domain = "local",
+		.text = dns_sd_empty_txt,
+		.port = &closed,
+	};
+
+	zassert_equal(mdns_responder_service_goodbye(&rec), -EINVAL, "Port 0");
+	zassert_equal(mdns_responder_service_goodbye(NULL), -EINVAL, "No record");
+	zassert_equal(sd_packet_count(), 0, "Something was sent");
+}
+
+/* A registered record of a port the responder listens on, so that it counts as bound. */
+static const uint16_t sd_bound_port = sys_cpu_to_be16(5353);
+static const struct dns_sd_rec sd_bound_rec = {
+	.instance = "zephyr",
+	.service = "_foo",
+	.proto = "_udp",
+	.domain = "local",
+	.text = dns_sd_empty_txt,
+	.port = &sd_bound_port,
+};
+
+ZTEST(test_mdns_responder, test_service_announce_sends_twice_one_second_apart)
+{
+	size_t first_round;
+
+	zassert_ok(mdns_responder_service_announce(&sd_bound_rec), "No announcement sent");
+	k_sleep(K_MSEC(100));
+	first_round = sd_packet_count();
+	zassert_true(first_round >= 1, "Nothing on the wire");
+
+	for (size_t i = 0; i < responses_count; i++) {
+		struct sd_record records[SD_RECORDS_MAX];
+		const struct sd_record *srv;
+		const struct sd_record *ptr;
+		uint16_t count;
+
+		if (!sd_packet(i)) {
+			continue;
+		}
+
+		count = read_sd_records(response_pkts[i], records, SD_RECORDS_MAX);
+		zassert_true(count >= 3, "Records missing in the answer section");
+		ptr = find_sd_record(records, count, DNS_RR_TYPE_PTR);
+		srv = find_sd_record(records, count, DNS_RR_TYPE_SRV);
+		zassert_not_null(ptr, "No PTR");
+		zassert_not_null(srv, "No SRV");
+		zassert_equal(ptr->ttl, 4500U, "PTR TTL");
+		zassert_equal(srv->ttl, 120U, "SRV TTL");
+		zassert_equal(srv->port, 5353, "Port");
+	}
+
+	k_sleep(K_MSEC(600));
+	zassert_equal(sd_packet_count(), first_round, "The repeat came early");
+
+	k_sleep(K_MSEC(600));
+	zassert_equal(sd_packet_count(), 2 * first_round, "No repeat after one second");
+
+	k_sleep(K_MSEC(1200));
+	zassert_equal(sd_packet_count(), 2 * first_round, "A third announcement");
+}
+
+ZTEST(test_mdns_responder, test_service_announce_refuses_a_closed_service)
+{
+	const uint16_t closed = 0;
+	const struct dns_sd_rec rec = {
+		.instance = "zephyr",
+		.service = "_foo",
+		.proto = "_udp",
+		.domain = "local",
+		.text = dns_sd_empty_txt,
+		.port = &closed,
+	};
+
+	zassert_equal(mdns_responder_service_announce(&rec), -EINVAL, "Port 0");
+	zassert_equal(mdns_responder_service_announce(NULL), -EINVAL, "No record");
+	zassert_equal(sd_packet_count(), 0, "Something was sent");
+}
+
 /* Scenario net.mdns.shared_name_probe: the shared name is probed, claimed, defended and
  * renamed on a conflict. A probe takes 0 to 250 ms to start, then three 250 ms steps.
  */
@@ -2047,6 +2249,31 @@ ZTEST(test_mdns_responder, test_name_probe_three_probes_then_claim)
 	zassert_equal(net_ntohl(record.ttl), CLAIMED_NAME_TTL);
 	release_captured_packets();
 	expect_answer_flags("zsdr", DNS_CLASS_IN | DNS_CLASS_FLUSH, CLAIMED_NAME_TTL);
+}
+
+ZTEST(test_mdns_responder, test_claim_announces_the_open_services)
+{
+	bool found = false;
+
+	SKIP_UNLESS_NAME_PROBE();
+
+	/* A service opened before the listeners were ready is covered by the next address
+	 * announcement; the claim is one.
+	 */
+	restart_name_claim();
+	wait_for_claim();
+	k_sleep(K_MSEC(300));
+
+	for (size_t i = 0; i < responses_count; i++) {
+		struct sd_record records[SD_RECORDS_MAX];
+		uint16_t count = read_sd_records(response_pkts[i], records, SD_RECORDS_MAX);
+		const struct sd_record *srv = find_sd_record(records, MIN(count, SD_RECORDS_MAX),
+							     DNS_RR_TYPE_SRV);
+
+		found = found || (srv != NULL && srv->port == 5353);
+	}
+
+	zassert_true(found, "No announcement of the open service after the claim");
 }
 
 ZTEST(test_mdns_responder, test_name_probe_conflict_takes_the_next_name)

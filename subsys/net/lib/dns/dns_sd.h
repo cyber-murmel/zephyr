@@ -146,6 +146,22 @@ int dns_sd_handle_ptr_query(struct net_if *iface, const struct dns_sd_rec *inst,
 	uint8_t *buf, uint16_t buf_size, bool announce);
 
 /**
+ * @brief Build the goodbye packet of a DNS-SD service
+ *
+ * The PTR, SRV and TXT records of @p inst with a TTL of zero, all in the Answer section, as
+ * RFC 6762 Section 10.1 asks of a responder that stops advertising a service. The port is
+ * written as @p inst points to it, and it is not checked: the service may be closed already.
+ *
+ * @param inst the DNS-SD record that was advertised
+ * @param buf output buffer
+ * @param buf_size size of the output buffer
+ *
+ * @return on success, number of bytes written to @p buf
+ * @return on failure, a negative errno value
+ */
+int dns_sd_build_goodbye(const struct dns_sd_rec *inst, uint8_t *buf, uint16_t buf_size);
+
+/**
  * @brief Handle a DNS SRV Query with DNS Service Discovery
  *
  * The response contains the SRV record in the Answer section and the

@@ -1098,9 +1098,113 @@ enum name_state {
 };
 
 #if defined(CONFIG_MDNS_RESPONDER_SHARED_NAME_PROBE) || \
-	defined(CONFIG_MDNS_RESPONDER_RUNTIME_IFACE_CONTROL)
+	defined(CONFIG_MDNS_RESPONDER_RUNTIME_IFACE_CONTROL) || \
+	defined(CONFIG_MDNS_RESPONDER_DNS_SD)
 /* Held while the listener sockets are closed and opened, and by whoever sends on them. */
 static K_MUTEX_DEFINE(reconfigure_lock);
+#endif
+
+#if defined(CONFIG_MDNS_RESPONDER_SHARED_NAME_PROBE) || defined(CONFIG_MDNS_RESPONDER_DNS_SD)
+
+/* Set once mdns_responder_init() has set up the listeners. Before that the sockets are still
+ * zero, which is a valid descriptor, so an early event must not make the work item send.
+ */
+static volatile bool listeners_ready;
+
+static int send_multicast(int sock, net_sa_family_t family, struct net_if *iface,
+			  struct net_buf *buf)
+{
+	net_socklen_t dst_len;
+	int ret;
+
+	COND_CODE_1(IS_ENABLED(CONFIG_NET_IPV6),
+		    (struct net_sockaddr_in6), (struct net_sockaddr_in)) dst;
+
+	ret = setup_dst_addr(sock, family, NULL, 0, (struct net_sockaddr *)&dst, &dst_len);
+	if (ret < 0) {
+		return ret;
+	}
+
+	ret = zsock_sendto(sock, buf->data, buf->len, 0, (struct net_sockaddr *)&dst, dst_len);
+	if (ret < 0) {
+		return -errno;
+	}
+
+	net_stats_update_dns_sent(iface);
+
+	return 0;
+}
+
+/* arg is whatever the sender was given: the name label, or the DNS-SD record. */
+typedef int (*build_packet_fn)(struct net_buf *buf, const void *arg, struct net_if *iface,
+			       net_sa_family_t family);
+
+static int send_built_packet(int sock, net_sa_family_t family, struct net_if *iface,
+			     build_packet_fn build, const void *arg)
+{
+	struct net_buf *buf;
+	int ret;
+
+	if (sock < 0 || iface == NULL) {
+		return -ENOTCONN;
+	}
+
+	buf = net_buf_alloc(&mdns_msg_pool, BUF_ALLOC_TIMEOUT);
+	if (buf == NULL) {
+		return -ENOMEM;
+	}
+
+	ret = build(buf, arg, iface, family);
+	if (ret == 0) {
+		ret = send_multicast(sock, family, iface, buf);
+	}
+
+	net_buf_unref(buf);
+
+	return ret;
+}
+
+/* Sends the packet on the socket of every enabled interface; returns how many went out. The
+ * sockets are closed and opened under reconfigure_lock, so they are used under it too.
+ */
+static uint8_t send_on_all_sockets(build_packet_fn build, const void *arg)
+{
+	uint8_t sent = 0U;
+
+	if (!listeners_ready) {
+		return 0U;
+	}
+
+	k_mutex_lock(&reconfigure_lock, K_FOREVER);
+#if defined(CONFIG_NET_IPV6)
+	ARRAY_FOR_EACH(v6_ctx, i) {
+		if (send_built_packet(v6_ctx[i].sock, NET_AF_INET6,
+				      net_if_get_by_index(i + 1), build, arg) == 0) {
+			sent++;
+		}
+	}
+#endif
+#if defined(CONFIG_NET_IPV4)
+	ARRAY_FOR_EACH(v4_ctx, i) {
+		if (send_built_packet(v4_ctx[i].sock, NET_AF_INET,
+				      net_if_get_by_index(i + 1), build, arg) == 0) {
+			sent++;
+		}
+	}
+#endif
+	k_mutex_unlock(&reconfigure_lock);
+
+	return sent;
+}
+
+#endif /* SHARED_NAME_PROBE || DNS_SD */
+
+#if defined(CONFIG_MDNS_RESPONDER_DNS_SD)
+static void __maybe_unused announce_registered_services(void);
+#else
+static inline void announce_registered_services(void)
+{
+}
 #endif
 
 #if defined(CONFIG_MDNS_RESPONDER_SHARED_NAME_PROBE)
@@ -1217,11 +1321,6 @@ static void restart_round_locked(uint32_t delay_ms)
 	claim.generation++;
 	k_work_reschedule(&claim_work, K_MSEC(delay_ms));
 }
-
-/* Set once mdns_responder_init() has set up the listeners. Before that the sockets are still
- * zero, which is a valid descriptor, so an early event must not make the work item send.
- */
-static volatile bool listeners_ready;
 
 static void name_listeners_ready(void)
 {
@@ -1698,36 +1797,14 @@ static void handle_name_probe_tie(const uint8_t *msg, size_t len, size_t pos,
 	}
 }
 
-static int send_multicast(int sock, net_sa_family_t family, struct net_if *iface,
-			  struct net_buf *buf)
-{
-	net_socklen_t dst_len;
-	int ret;
-
-	COND_CODE_1(IS_ENABLED(CONFIG_NET_IPV6),
-		    (struct net_sockaddr_in6), (struct net_sockaddr_in)) dst;
-
-	ret = setup_dst_addr(sock, family, NULL, 0, (struct net_sockaddr *)&dst, &dst_len);
-	if (ret < 0) {
-		return ret;
-	}
-
-	ret = zsock_sendto(sock, buf->data, buf->len, 0, (struct net_sockaddr *)&dst, dst_len);
-	if (ret < 0) {
-		return -errno;
-	}
-
-	net_stats_update_dns_sent(iface);
-
-	return 0;
-}
-
 /* A probe: the question "<label>.local ANY", and our records in the authority section, RFC
  * 6762 8.1. Without the unicast response bit: the listener sockets are bound to the multicast
  * group, so a unicast reply from a host that holds the name would never reach dns_read().
  */
-static int build_probe(struct net_buf *buf, const char *label, struct net_if *iface)
+static int build_probe(struct net_buf *buf, const void *arg, struct net_if *iface,
+			     net_sa_family_t family)
 {
+	const char *label = arg;
 	static const char local_label[] = "local";
 	struct answer_ctx ctx = {
 		.query = buf,
@@ -1764,8 +1841,10 @@ static int build_probe(struct net_buf *buf, const char *label, struct net_if *if
 }
 
 /* The announcement: the answer an ANY query for the name would get, sent unasked. */
-static int build_announcement(struct net_buf *buf, const char *label, struct net_if *iface)
+static int build_announcement(struct net_buf *buf, const void *arg, struct net_if *iface,
+			     net_sa_family_t family)
 {
+	const char *label = arg;
 	char fqdn[NAME_FQDN_SIZE];
 
 	snprintk(fqdn, sizeof(fqdn), "%s.local", label);
@@ -1780,8 +1859,10 @@ static int build_announcement(struct net_buf *buf, const char *label, struct net
  * before (the 169.254 one when a lease arrives) is retracted by neither packet: caches keep it
  * for up to the 120 s TTL.
  */
-static int build_goodbye(struct net_buf *buf, const char *label, struct net_if *iface)
+static int build_goodbye(struct net_buf *buf, const void *arg, struct net_if *iface,
+			     net_sa_family_t family)
 {
+	const char *label = arg;
 	char fqdn[NAME_FQDN_SIZE];
 
 	snprintk(fqdn, sizeof(fqdn), "%s.local", label);
@@ -1789,66 +1870,6 @@ static int build_goodbye(struct net_buf *buf, const char *label, struct net_if *
 	net_buf_add_mem(buf, fqdn, strlen(fqdn));
 
 	return create_answer(buf, DNS_RR_TYPE_ANY, iface, false, ANSWER_GOODBYE, 0U);
-}
-
-typedef int (*build_packet_fn)(struct net_buf *buf, const char *label, struct net_if *iface);
-
-static int send_built_packet(int sock, net_sa_family_t family, struct net_if *iface,
-			     build_packet_fn build, const char *label)
-{
-	struct net_buf *buf;
-	int ret;
-
-	if (sock < 0 || iface == NULL) {
-		return -ENOTCONN;
-	}
-
-	buf = net_buf_alloc(&mdns_msg_pool, BUF_ALLOC_TIMEOUT);
-	if (buf == NULL) {
-		return -ENOMEM;
-	}
-
-	ret = build(buf, label, iface);
-	if (ret == 0) {
-		ret = send_multicast(sock, family, iface, buf);
-	}
-
-	net_buf_unref(buf);
-
-	return ret;
-}
-
-/* Sends the packet on the socket of every enabled interface; returns how many went out. The
- * sockets are closed and opened under reconfigure_lock, so they are used under it too.
- */
-static uint8_t send_on_all_sockets(build_packet_fn build, const char *label)
-{
-	uint8_t sent = 0U;
-
-	if (!listeners_ready) {
-		return 0U;
-	}
-
-	k_mutex_lock(&reconfigure_lock, K_FOREVER);
-#if defined(CONFIG_NET_IPV6)
-	ARRAY_FOR_EACH(v6_ctx, i) {
-		if (send_built_packet(v6_ctx[i].sock, NET_AF_INET6,
-				      net_if_get_by_index(i + 1), build, label) == 0) {
-			sent++;
-		}
-	}
-#endif
-#if defined(CONFIG_NET_IPV4)
-	ARRAY_FOR_EACH(v4_ctx, i) {
-		if (send_built_packet(v4_ctx[i].sock, NET_AF_INET,
-				      net_if_get_by_index(i + 1), build, label) == 0) {
-			sent++;
-		}
-	}
-#endif
-	k_mutex_unlock(&reconfigure_lock);
-
-	return sent;
 }
 
 /* No probe went out (no socket or no link): the round is not counted, and tried again. */
@@ -1881,7 +1902,11 @@ static void send_announcement(const struct claim_snapshot *round, const char *la
 {
 	if (send_on_all_sockets(build_announcement, label) == 0U) {
 		announce_again(round);
+		return;
 	}
+
+	/* A service announced before the sockets or addresses were up went unheard: say it now. */
+	announce_registered_services();
 }
 
 static void send_goodbye(uint32_t suffix)
@@ -1998,6 +2023,9 @@ static inline void name_probe_start(void)
 
 static inline void name_listeners_ready(void)
 {
+#if defined(CONFIG_MDNS_RESPONDER_DNS_SD)
+	listeners_ready = true;
+#endif
 }
 
 static inline enum name_state name_query_state(const char *name, const char *suffix,
@@ -3708,6 +3736,10 @@ static void announce_start(struct k_work *work)
 	do_announce = true;
 	announce_count++;
 
+	if (!IS_ENABLED(CONFIG_MDNS_RESPONDER_ANNOUNCE_DNS_SD)) {
+		announce_registered_services();
+	}
+
 	/* Do not re-schedule if we were triggered by the DHCP BOUND event */
 	if (COND_CODE_1(CONFIG_NET_DHCPV4, (&announce_timer != dwork), (true))) {
 		ret = k_work_reschedule_for_queue(&mdns_work_q, dwork, K_SECONDS(ANNOUNCE_TIMEOUT));
@@ -3740,6 +3772,7 @@ static void do_init_listener(struct k_work *work)
 			NET_ERR("Cannot start %s responder", "mDNS");
 		} else {
 			init_listener_done = true;
+			name_listeners_ready();
 		};
 
 		/* Allow runtime enable/disable to rebuild the listeners now
@@ -3790,6 +3823,131 @@ static int mdns_responder_init(void)
 	return ret;
 #endif
 }
+
+#if defined(CONFIG_MDNS_RESPONDER_DNS_SD)
+
+/* The goodbye takes the port from the copy the caller made, the service is closed already. */
+static int build_service_goodbye(struct net_buf *buf, const void *arg, struct net_if *iface,
+				 net_sa_family_t family)
+{
+	int ret = dns_sd_build_goodbye(arg, buf->data, net_buf_tailroom(buf));
+
+	if (ret < 0) {
+		return ret;
+	}
+
+	buf->len = ret;
+
+	return 0;
+}
+
+int mdns_responder_service_goodbye(const struct dns_sd_rec *rec)
+{
+	if (rec == NULL || rec->port == NULL || *rec->port == 0U || !dns_sd_rec_is_valid(rec)) {
+		return -EINVAL;
+	}
+
+	if (send_on_all_sockets(build_service_goodbye, rec) == 0U) {
+		return -ENETDOWN;
+	}
+
+	return 0;
+}
+
+/* The records as a query for the instance would get them, with the address of the interface
+ * that carries the packet.
+ */
+static int build_service_announce(struct net_buf *buf, const void *arg, struct net_if *iface,
+				  net_sa_family_t family)
+{
+	const struct net_in_addr *addr4 = NULL;
+	const struct net_in6_addr *addr6 = NULL;
+	int ret;
+
+#if defined(CONFIG_NET_IPV4)
+	if (family == NET_AF_INET) {
+		struct net_sockaddr_in group;
+
+		create_ipv4_addr(&group);
+		addr4 = net_if_ipv4_select_src_addr(iface, &group.sin_addr);
+	}
+#endif
+#if defined(CONFIG_NET_IPV6)
+	if (family == NET_AF_INET6) {
+		struct net_sockaddr_in6 group;
+
+		create_ipv6_addr(&group);
+		addr6 = net_if_ipv6_select_src_addr(iface, &group.sin6_addr);
+	}
+#endif
+
+	ret = dns_sd_handle_ptr_query(iface, arg, addr4, addr6, buf->data,
+				      net_buf_tailroom(buf), true);
+	if (ret < 0) {
+		return ret;
+	}
+
+	buf->len = ret;
+
+	return 0;
+}
+
+/* The record whose second announcement is due. Only one: a service announced again before
+ * the repeat goes out takes the place of the one before, which then gets no repeat.
+ */
+static atomic_ptr_t announce_pending;
+
+static void announce_repeat(struct k_work *work)
+{
+	const struct dns_sd_rec *rec = atomic_ptr_clear(&announce_pending);
+
+	ARG_UNUSED(work);
+
+	if (rec != NULL) {
+		(void)send_on_all_sockets(build_service_announce, rec);
+	}
+}
+
+static K_WORK_DELAYABLE_DEFINE(announce_repeat_work, announce_repeat);
+
+/* The records that are open now, announced once, for services that opened before an address
+ * announcement could carry them.
+ */
+static void __maybe_unused announce_registered_services(void)
+{
+	const struct dns_sd_rec *record;
+	size_t rec_num;
+
+	DNS_SD_COUNT(&rec_num);
+
+	for (size_t i = 0; i < rec_num; i++) {
+		DNS_SD_GET(i, &record);
+		(void)send_on_all_sockets(build_service_announce, record);
+	}
+
+	for (size_t i = 0; i < external_records_count; i++) {
+		(void)send_on_all_sockets(build_service_announce, &external_records[i]);
+	}
+}
+
+int mdns_responder_service_announce(const struct dns_sd_rec *rec)
+{
+	if (rec == NULL || rec->port == NULL || *rec->port == 0U || !dns_sd_rec_is_valid(rec)) {
+		return -EINVAL;
+	}
+
+	if (send_on_all_sockets(build_service_announce, rec) == 0U) {
+		return -ENETDOWN;
+	}
+
+	/* RFC 6762 8.3: at least two, one second apart. */
+	atomic_ptr_set(&announce_pending, (atomic_ptr_val_t)rec);
+	(void)k_work_reschedule(&announce_repeat_work, K_SECONDS(1));
+
+	return 0;
+}
+
+#endif /* CONFIG_MDNS_RESPONDER_DNS_SD */
 
 int mdns_responder_set_ext_records(const struct dns_sd_rec *records, size_t count)
 {
