@@ -2006,7 +2006,11 @@ static void name_address_handler(uint64_t mgmt_event, struct net_if *iface, void
 
 NET_MGMT_REGISTER_EVENT_HANDLER(mdns_name_if_events, NET_EVENT_IF_UP, name_if_up_handler, NULL);
 /* One handler for each event: IPv4 and IPv6 events are of different layers. */
-NET_MGMT_REGISTER_EVENT_HANDLER(mdns_name_v4_events, NET_EVENT_IPV4_ADDR_ADD,
+/* An IPv4 address under conflict detection is still tentative at ADDR_ADD and cannot be
+ * offered yet, so the claimed name is announced again when the detection succeeds.
+ */
+NET_MGMT_REGISTER_EVENT_HANDLER(mdns_name_v4_events,
+				NET_EVENT_IPV4_ADDR_ADD | NET_EVENT_IPV4_ACD_SUCCEED,
 				name_address_handler, NULL);
 NET_MGMT_REGISTER_EVENT_HANDLER(mdns_name_v6_events, NET_EVENT_IPV6_DAD_SUCCEED,
 				name_address_handler, NULL);
@@ -2511,7 +2515,8 @@ static void mdns_addr_ipv4_event_handler(uint64_t mgmt_event, struct net_if *ifa
 	uint32_t probe_delay = sys_rand32_get() % 250;
 	int ret;
 
-	if ((mgmt_event != NET_EVENT_IPV4_ADDR_ADD) && (mgmt_event != NET_EVENT_IPV4_ADDR_DEL)) {
+	if ((mgmt_event != NET_EVENT_IPV4_ADDR_ADD) && (mgmt_event != NET_EVENT_IPV4_ADDR_DEL) &&
+	    (mgmt_event != NET_EVENT_IPV4_ACD_SUCCEED)) {
 		return;
 	}
 
@@ -2524,7 +2529,11 @@ static void mdns_addr_ipv4_event_handler(uint64_t mgmt_event, struct net_if *ifa
 			continue;
 		}
 
-		if (mgmt_event == NET_EVENT_IPV4_ADDR_ADD) {
+		/* An address under conflict detection is tentative at ADDR_ADD, so the probe
+		 * and the announcement are scheduled again once the detection has succeeded.
+		 */
+		if (mgmt_event == NET_EVENT_IPV4_ADDR_ADD ||
+		    mgmt_event == NET_EVENT_IPV4_ACD_SUCCEED) {
 			ret = add_address(iface, NET_AF_INET, info, info_length);
 			if (ret < 0 && ret != -EALREADY) {
 				NET_DBG("Cannot %s %s address (%d)", "add", "IPv4", ret);
@@ -2573,7 +2582,8 @@ static void mdns_addr_ipv4_event_handler(uint64_t mgmt_event, struct net_if *ifa
 }
 
 NET_MGMT_REGISTER_EVENT_HANDLER(mdns_addr_ipv4_events,
-				NET_EVENT_IPV4_ADDR_ADD | NET_EVENT_IPV4_ADDR_DEL,
+				NET_EVENT_IPV4_ADDR_ADD | NET_EVENT_IPV4_ADDR_DEL |
+				NET_EVENT_IPV4_ACD_SUCCEED,
 				mdns_addr_ipv4_event_handler, NULL);
 #endif /* defined(CONFIG_NET_IPV4) */
 

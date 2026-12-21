@@ -2522,6 +2522,61 @@ ZTEST(test_mdns_responder, test_name_probe_address_replaced_is_no_conflict)
 	zassert_false(wait_for_probe_of("zsdr-2", 200), "zsdr-2 is probed");
 }
 
+static bool sent_response_has_ipv4(const struct net_in_addr *addr)
+{
+	uint8_t msg[256];
+
+	for (size_t n = 0; n < responses_count; n++) {
+		size_t len = net_buf_linearize(msg, sizeof(msg), response_pkts[n]->buffer, 0,
+					       sizeof(msg));
+
+		for (size_t at = 0; at + sizeof(*addr) <= len; at++) {
+			if (memcmp(&msg[at], addr, sizeof(*addr)) == 0) {
+				return true;
+			}
+		}
+	}
+
+	return false;
+}
+
+/* A DHCP address is tentative while the conflict detection runs. The claimed name leaves it
+ * out then and is announced again, now with the A record, when the detection has succeeded.
+ */
+ZTEST(test_mdns_responder, test_name_claim_announces_ipv4_after_conflict_detection)
+{
+	struct net_in_addr leased = { { { 192, 0, 2, 77 } } };
+	struct net_if_addr *ifaddr;
+
+	SKIP_UNLESS_NAME_PROBE();
+
+	restart_name_claim();
+	wait_for_claim();
+	release_captured_packets();
+
+	ifaddr = net_if_ipv4_addr_add(iface1, &leased, NET_ADDR_MANUAL, 0);
+	zassert_not_null(ifaddr, "Cannot add the address");
+	ifaddr->addr_state = NET_ADDR_TENTATIVE;
+	net_mgmt_event_notify_with_info(NET_EVENT_IPV4_ADDR_ADD, iface1, &leased, sizeof(leased));
+
+	k_sleep(K_MSEC(PROBE_ROUND_MS));
+	zassert_false(sent_response_has_ipv4(&leased), "A tentative address was announced");
+
+	release_captured_packets();
+	ifaddr->addr_state = NET_ADDR_PREFERRED;
+	net_mgmt_event_notify_with_info(NET_EVENT_IPV4_ACD_SUCCEED, iface1, &leased,
+					sizeof(leased));
+
+	for (int waited_ms = 0; waited_ms < PROBE_ROUND_MS && !sent_response_has_ipv4(&leased);
+	     waited_ms += 20) {
+		k_sleep(K_MSEC(20));
+	}
+
+	zassert_true(sent_response_has_ipv4(&leased), "No announcement with the A record");
+
+	net_if_ipv4_addr_rm(iface1, &leased);
+}
+
 /* The first label of the name the response answers for. */
 static void response_label(struct net_pkt *pkt, char *label, size_t size)
 {
