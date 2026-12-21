@@ -45,6 +45,17 @@ config USBD_CDC_NCM_SEND_MAX_DGRAM_PER_NTB
 	  soon as the first completes. This takes a second IN buffer and
 	  USBD_CDC_NCM_SEND_NTB_MAX_SIZE must leave room for the datagrams.
 
+config USBD_CDC_NCM_TX_TIMEOUT_MS
+	int "Send timeout in milliseconds"
+	range 0 $(INT32_MAX)
+	default 100
+	help
+	  How long sending a datagram waits for the IN transfer in flight
+	  when no NTB has room for it. After that the datagram is dropped
+	  and the send fails with -EAGAIN, so a host that stops reading
+	  the bulk IN endpoint cannot block the sending thread for good.
+	  0 waits without a limit.
+
 config USBD_CDC_NCM_SUPPORT_NTB32
 	bool "Support NTB32 format"
 	help

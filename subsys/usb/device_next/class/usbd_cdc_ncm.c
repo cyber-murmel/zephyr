@@ -45,6 +45,10 @@ enum {
 #define CDC_NCM_SEND_MAX_DATAGRAMS_PER_NTB CONFIG_USBD_CDC_NCM_SEND_MAX_DGRAM_PER_NTB
 #define CDC_NCM_SEND_NTB_MAX_SIZE CONFIG_USBD_CDC_NCM_SEND_NTB_MAX_SIZE
 
+#define CDC_NCM_TX_TIMEOUT                                                                         \
+	((CONFIG_USBD_CDC_NCM_TX_TIMEOUT_MS == 0) ? K_FOREVER                                      \
+						    : K_MSEC(CONFIG_USBD_CDC_NCM_TX_TIMEOUT_MS))
+
 /* Chapter 6.3 table 6-5 and 6-6 */
 struct cdc_ncm_notification {
 	union {
@@ -1220,8 +1224,14 @@ static int cdc_ncm_send(const struct device *dev, struct net_pkt *const pkt)
 
 		/* NTB full or no buffer left: wait for the transfer in flight. */
 		k_mutex_unlock(&data->tx_lock);
-		k_sem_take(&data->sync_sem, K_FOREVER);
+		ret = k_sem_take(&data->sync_sem, CDC_NCM_TX_TIMEOUT);
 		k_mutex_lock(&data->tx_lock, K_FOREVER);
+
+		if (ret != 0) {
+			LOG_DBG("IN transfer did not complete, drop");
+			ret = -EAGAIN;
+			goto out;
+		}
 
 		if (!atomic_test_bit(&data->state, CDC_NCM_DATA_IFACE_ENABLED)) {
 			ret = -EACCES;
