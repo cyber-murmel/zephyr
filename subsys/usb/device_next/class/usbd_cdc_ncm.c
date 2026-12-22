@@ -241,11 +241,11 @@ struct cdc_ncm_eth_data {
 	uint16_t tx_seq;
 	uint16_t rx_seq;
 
-	/* Guards the IN NTB being filled and the transfer in flight flag. */
+	/* Guards the IN NTB being filled and the number of transfers in flight. */
 	struct k_mutex tx_lock;
 	struct net_buf *tx_ntb;
 	uint16_t tx_count;
-	bool tx_busy;
+	uint8_t tx_inflight;
 	struct k_sem sync_sem;
 
 	struct k_work_delayable notif_work;
@@ -784,15 +784,19 @@ static int cdc_ncm_ntb_append(struct cdc_ncm_eth_data *const data, struct net_pk
 	return 0;
 }
 
-/* Start the IN transfer of the NTB being filled, unless one is in flight. Lock held. */
+/* Start the IN transfer of the NTB being filled, unless limit transfers are in flight.
+ * A full NTB passes CDC_NCM_SEND_NTB_BUFFERS and is queued behind the one on the wire, so the
+ * controller driver starts it on completion. A partial NTB passes 1: it only goes out when the
+ * wire is idle, the completion of the last transfer sends it otherwise. Lock held.
+ */
 static int cdc_ncm_tx_kick(struct usbd_class_data *const c_data,
-			   struct cdc_ncm_eth_data *const data)
+			   struct cdc_ncm_eth_data *const data, uint8_t limit)
 {
 	struct net_buf *buf = data->tx_ntb;
 	union send_ntb *ntb;
 	int ret;
 
-	if (data->tx_busy || buf == NULL) {
+	if (data->tx_inflight >= limit || buf == NULL) {
 		return 0;
 	}
 
@@ -810,16 +814,27 @@ static int cdc_ncm_tx_kick(struct usbd_class_data *const c_data,
 		udc_ep_buf_set_zlp(buf);
 	}
 
-	data->tx_busy = true;
+	data->tx_inflight++;
 	ret = usbd_ep_enqueue(c_data, buf);
 	if (ret) {
 		LOG_ERR("Failed to enqueue net_buf for 0x%02x",
 			cdc_ncm_get_bulk_in(c_data));
-		data->tx_busy = false;
+		data->tx_inflight--;
 		net_buf_unref(buf);
 	}
 
 	return ret;
+}
+
+/* After appending: an NTB with no room for another frame is queued behind the one on the wire, a
+ * partial one waits for the wire to be idle. Lock held.
+ */
+static int cdc_ncm_tx_kick_filled(struct usbd_class_data *const c_data,
+				  struct cdc_ncm_eth_data *const data)
+{
+	const bool full = data->tx_ntb != NULL && !cdc_ncm_ntb_fits(data, NET_ETH_MAX_FRAME_SIZE);
+
+	return cdc_ncm_tx_kick(c_data, data, full ? CDC_NCM_SEND_NTB_BUFFERS : 1U);
 }
 
 static int usbd_cdc_ncm_request(struct usbd_class_data *const c_data,
@@ -840,9 +855,9 @@ static int usbd_cdc_ncm_request(struct usbd_class_data *const c_data,
 	if (bi->ep == cdc_ncm_get_bulk_in(c_data)) {
 		k_mutex_lock(&data->tx_lock, K_FOREVER);
 		net_buf_unref(buf);
-		data->tx_busy = false;
-		/* Datagrams collected meanwhile go out right away. */
-		(void)cdc_ncm_tx_kick(c_data, data);
+		data->tx_inflight--;
+		/* Datagrams collected meanwhile go out once the wire is idle. */
+		(void)cdc_ncm_tx_kick_filled(c_data, data);
 		k_mutex_unlock(&data->tx_lock);
 		k_sem_give(&data->sync_sem);
 		cdc_ncm_fast_tx_ready(dev, data);
@@ -1267,13 +1282,13 @@ static int cdc_ncm_send(const struct device *dev, struct net_pkt *const pkt)
 			if (data->tx_ntb != NULL) {
 				continue;
 			}
-			if (!data->tx_busy) {
+			if (data->tx_inflight == 0U) {
 				LOG_ERR("Failed to allocate buffer");
 				ret = -ENOMEM;
 				goto out;
 			}
-		} else if (!data->tx_busy) {
-			ret = cdc_ncm_tx_kick(c_data, data);
+		} else if (data->tx_inflight < CDC_NCM_SEND_NTB_BUFFERS) {
+			ret = cdc_ncm_tx_kick(c_data, data, CDC_NCM_SEND_NTB_BUFFERS);
 			if (ret) {
 				goto out;
 			}
@@ -1299,8 +1314,8 @@ static int cdc_ncm_send(const struct device *dev, struct net_pkt *const pkt)
 
 	ret = cdc_ncm_ntb_append(data, pkt, len);
 	if (ret == 0) {
-		/* Immediately if idle, else on completion of the one in flight. */
-		ret = cdc_ncm_tx_kick(c_data, data);
+		/* Immediately if idle, else on completion of the last one in flight. */
+		ret = cdc_ncm_tx_kick_filled(c_data, data);
 	}
 
 out:
@@ -1361,10 +1376,10 @@ int usbd_cdc_ncm_send_frames(const struct device *dev, const struct usbd_cdc_ncm
 			}
 		}
 		if (!cdc_ncm_ntb_fits(data, len)) {
-			if (data->tx_busy) {
+			if (data->tx_inflight >= CDC_NCM_SEND_NTB_BUFFERS) {
 				break;
 			}
-			if (cdc_ncm_tx_kick(c_data, data) != 0) {
+			if (cdc_ncm_tx_kick(c_data, data, CDC_NCM_SEND_NTB_BUFFERS) != 0) {
 				ret = taken == 0U ? -EACCES : 0;
 				break;
 			}
@@ -1373,8 +1388,8 @@ int usbd_cdc_ncm_send_frames(const struct device *dev, const struct usbd_cdc_ncm
 		cdc_ncm_ntb_append_frame(data, &frames[taken]);
 		taken++;
 	}
-	/* Immediately if idle, else on completion of the one in flight. */
-	if (cdc_ncm_tx_kick(c_data, data) != 0 && taken == 0U) {
+	/* Immediately if idle, else on completion of the last one in flight. */
+	if (cdc_ncm_tx_kick_filled(c_data, data) != 0 && taken == 0U) {
 		ret = -EACCES;
 	}
 	k_mutex_unlock(&data->tx_lock);

@@ -33,16 +33,18 @@ struct usbd_cdc_ncm_frame {
 
 /**
  * Append frames to the IN NTB without waiting. The bytes are copied before this returns: the
- * buffers are the caller's again for every frame taken. The NTB is handed to the host at once if
- * no IN transfer is in flight, else when the one in flight is done (the class's own rule).
+ * buffers are the caller's again for every frame taken. A full NTB is queued at once, up to the
+ * number of send NTB buffers in flight (the controller starts it when the one before is done). A
+ * partial NTB is handed to the host at once if no IN transfer is in flight, else when the last
+ * one in flight is done (the class's own rule).
  *
  * @param dev the NCM network device (net_if_get_device() of its interface)
  * @param frames the frames to send
  * @param n number of entries of @p frames
  *
  * @return how many frames of the array were taken, in order
- * @retval 0 no NTB has room. While an IN transfer is in flight the ready callback follows its
- *         completion. When none is in flight the NTB pool is empty (taken by other users): no
+ * @retval 0 no NTB has room. While IN transfers are in flight the ready callback follows the
+ *         completion of one. When none is in flight the NTB pool is empty (taken by other users): no
  *         callback comes, poll usbd_cdc_ncm_tx_free().
  * @retval -EACCES the host has not enabled the data interface
  * @retval -EMSGSIZE a frame above NET_ETH_MAX_FRAME_SIZE (none taken)
