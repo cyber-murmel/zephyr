@@ -43,6 +43,8 @@ enum {
 #define CDC_NCM_RECV_MAX_DATAGRAMS_PER_NTB CONFIG_USBD_CDC_NCM_MAX_DGRAM_PER_NTB
 #define CDC_NCM_RECV_NTB_MAX_SIZE CONFIG_USBD_CDC_NCM_RECV_NTB_MAX_SIZE
 
+#define CDC_NCM_RX_COPY_SIZE CONFIG_USBD_CDC_NCM_RX_COPY_SIZE
+
 #define CDC_NCM_SEND_MAX_DATAGRAMS_PER_NTB CONFIG_USBD_CDC_NCM_SEND_MAX_DGRAM_PER_NTB
 #define CDC_NCM_SEND_NTB_MAX_SIZE CONFIG_USBD_CDC_NCM_SEND_NTB_MAX_SIZE
 
@@ -250,6 +252,11 @@ struct cdc_ncm_eth_data {
 
 	struct k_work_delayable notif_work;
 
+#if CDC_NCM_RX_COPY_SIZE > 0
+	/* A small OUT NTB, parsed after the OUT buffer went back to the endpoint. */
+	uint8_t rx_copy[CDC_NCM_RX_COPY_SIZE] __aligned(4);
+#endif
+
 #ifdef CONFIG_USBD_CDC_NCM_FAST
 	/* Held while a fast path callback runs, so removing them waits for it. */
 	struct k_mutex fast_lock;
@@ -370,6 +377,7 @@ static int cdc_ncm_out_start(struct usbd_class_data *const c_data)
 	ep = cdc_ncm_get_bulk_out(c_data);
 	buf = cdc_ncm_buf_alloc(ep);
 	if (buf == NULL) {
+		atomic_clear_bit(&data->state, CDC_NCM_OUT_ENGAGED);
 		return -ENOMEM;
 	}
 
@@ -377,6 +385,7 @@ static int cdc_ncm_out_start(struct usbd_class_data *const c_data)
 	if (ret) {
 		LOG_ERR("Failed to enqueue net_buf for 0x%02x", ep);
 		net_buf_unref(buf);
+		atomic_clear_bit(&data->state, CDC_NCM_OUT_ENGAGED);
 	} else {
 		LOG_DBG("enqueue out %u", buf->size);
 	}
@@ -474,11 +483,10 @@ static int verify_nth16(struct cdc_ncm_eth_data *const data,
 	return 0;
 }
 
-static int check_frame(struct cdc_ncm_eth_data *data, struct net_buf *const buf)
+static int check_frame(struct cdc_ncm_eth_data *data, const union recv_ntb *const ntb,
+		       const uint16_t len)
 {
-	const union recv_ntb *ntb = (union recv_ntb *)buf->data;
 	const struct nth16 *nthdr16 = &ntb->nth;
-	uint16_t len = buf->len;
 	int ndx = 0;
 	const struct ndp16_datagram *ndp_datagram;
 	const struct ndp16 *ndptr16;
@@ -548,8 +556,6 @@ static int check_frame(struct cdc_ncm_eth_data *data, struct net_buf *const buf)
 	return 0;
 }
 
-#define NET_PKT_ALLOC_TIMEOUT 100 /* ms */
-
 #ifdef CONFIG_USBD_CDC_NCM_FAST
 /* A datagram of an OUT NTB to the hook, if there is one. True if it claimed the frame. */
 static bool cdc_ncm_fast_rx(const struct device *dev, struct cdc_ncm_eth_data *const data,
@@ -588,45 +594,23 @@ static inline void cdc_ncm_fast_tx_ready(const struct device *dev,
 }
 #endif
 
-static int cdc_ncm_acl_out_cb(struct usbd_class_data *const c_data,
-			      struct net_buf *const buf, const int err)
+/* Pass the datagrams of an NTB on: to the hook first, then to the network stack. */
+static void cdc_ncm_rx_ntb(const struct device *dev, struct cdc_ncm_eth_data *const data,
+			   const union recv_ntb *const ntb, const uint16_t ntb_len)
 {
-	const struct device *dev = usbd_class_get_private(c_data);
-	const union recv_ntb *ntb = (union recv_ntb *)buf->data;
-	struct cdc_ncm_eth_data *data = dev->data;
 	const struct ndp16_datagram *ndp_datagram;
 	const struct nth16 *nthdr16;
 	const struct ndp16 *ndp;
-	struct net_pkt *pkt, *src;
+	struct net_pkt *pkt;
 	uint16_t start, len;
 	uint16_t count;
 	int ret;
 
-	if (err || buf->len == 0) {
-		if (err != -ECONNABORTED) {
-			LOG_ERR("Bulk OUT transfer error (%d) or zero length", err);
-		}
-
-		goto restart_out_transfer;
-	}
-
-	ret = check_frame(data, buf);
+	ret = check_frame(data, ntb, ntb_len);
 	if (ret < 0) {
 		LOG_ERR("check frame failed (%d)", ret);
-		goto restart_out_transfer;
+		return;
 	}
-
-	/* Temporary source pkt we use to copy one Ethernet frame from
-	 * the list of USB net_buf's.
-	 */
-	src = net_pkt_alloc(K_MSEC(NET_PKT_ALLOC_TIMEOUT));
-	if (src == NULL) {
-		LOG_ERR("src packet alloc fail");
-		goto restart_out_transfer;
-	}
-
-	net_pkt_append_buffer(src, buf);
-	net_pkt_set_overwrite(src, true);
 
 	nthdr16 = &ntb->nth;
 	LOG_DBG("NTH16: wSequence %u wBlockLength %u wNdpIndex %u",
@@ -663,23 +647,14 @@ static int cdc_ncm_acl_out_cb(struct usbd_class_data *const c_data,
 		pkt = net_pkt_rx_alloc_with_buffer(data->iface, len, NET_AF_UNSPEC, 0, K_FOREVER);
 		if (!pkt) {
 			LOG_ERR("No memory for net_pkt");
-			goto unref_packet;
+			continue;
 		}
 
-		net_pkt_cursor_init(src);
-
-		ret = net_pkt_skip(src, start);
-		if (ret < 0) {
-			LOG_ERR("Cannot advance pkt by %u bytes (%d)", start, ret);
-			net_pkt_unref(pkt);
-			goto unref_packet;
-		}
-
-		ret = net_pkt_copy(pkt, src, len);
+		ret = net_pkt_write(pkt, ntb->data + start, len);
 		if (ret < 0) {
 			LOG_ERR("Cannot copy data (%d)", ret);
 			net_pkt_unref(pkt);
-			goto unref_packet;
+			continue;
 		}
 
 		LOG_DBG("Received packet len %zu", net_pkt_get_len(pkt));
@@ -689,12 +664,12 @@ static int cdc_ncm_acl_out_cb(struct usbd_class_data *const c_data,
 			net_pkt_unref(pkt);
 		}
 	}
+}
 
-unref_packet:
-	src->buffer = NULL;
-	net_pkt_unref(src);
-
-restart_out_transfer:
+/* Give the OUT buffer back and queue the next transfer. */
+static int cdc_ncm_out_rearm(struct usbd_class_data *const c_data,
+			     struct cdc_ncm_eth_data *const data, struct net_buf *const buf)
+{
 	net_buf_unref(buf);
 
 	atomic_clear_bit(&data->state, CDC_NCM_OUT_ENGAGED);
@@ -703,6 +678,51 @@ restart_out_transfer:
 	}
 
 	return 0;
+}
+
+static int cdc_ncm_acl_out_cb(struct usbd_class_data *const c_data,
+			      struct net_buf *const buf, const int err)
+{
+	const struct device *dev = usbd_class_get_private(c_data);
+	struct cdc_ncm_eth_data *data = dev->data;
+	uint16_t len = buf->len;
+	const union recv_ntb *ntb = (const union recv_ntb *)buf->data;
+	bool rearmed = false;
+	int ret = 0;
+
+	if (err || len == 0) {
+		if (err != -ECONNABORTED) {
+			LOG_ERR("Bulk OUT transfer error (%d) or zero length", err);
+		}
+
+		return cdc_ncm_out_rearm(c_data, data, buf);
+	}
+
+#if CDC_NCM_RX_COPY_SIZE > 0
+	if (len <= CDC_NCM_RX_COPY_SIZE) {
+		/* The next completion is handled by the USB device thread after this one
+		 * returns, so the copy is not overwritten while it is parsed. The same holds
+		 * for update() and disable() called by the stack. An application calling
+		 * usbd_disable() from its own thread can run disable() during the parse, which
+		 * only clears state bits, drops the carrier and drops queued transmit data.
+		 */
+		memcpy(data->rx_copy, buf->data, len);
+		ntb = (const union recv_ntb *)data->rx_copy;
+		ret = cdc_ncm_out_rearm(c_data, data, buf);
+		rearmed = true;
+	}
+#endif
+
+	/* One call site lets the compiler inline the parser into the callback, which an
+	 * application may relocate to RAM.
+	 */
+	cdc_ncm_rx_ntb(dev, data, ntb, len);
+
+	if (!rearmed) {
+		ret = cdc_ncm_out_rearm(c_data, data, buf);
+	}
+
+	return ret;
 }
 
 static void ncm_handle_notifications(const struct device *dev, const int err)

@@ -28,6 +28,18 @@ config USBD_CDC_NCM_RECV_NTB_MAX_SIZE
 	  for several datagrams lets the host aggregate them into one
 	  transfer, together with USBD_CDC_NCM_MAX_DGRAM_PER_NTB.
 
+config USBD_CDC_NCM_RX_COPY_SIZE
+	int "Size of an OUT NTB that is copied before it is parsed"
+	range 0 USBD_CDC_NCM_RECV_NTB_MAX_SIZE
+	default 0
+	help
+	  An OUT NTB of at most this many bytes is copied to a buffer of this
+	  size in the class data. The OUT buffer goes back to the endpoint at
+	  once and the next transfer is queued before the copy is parsed, so
+	  the host is not held off while datagrams are handed on. Useful for
+	  streams of small NTBs, such as TCP acknowledgements. A larger NTB is
+	  parsed in place. 0 disables the copy.
+
 config USBD_CDC_NCM_SEND_NTB_MAX_SIZE
 	int "Max size of a sent NTB"
 	range 2048 16384
