@@ -10,6 +10,7 @@
 #include <zephyr/drivers/sdhc.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/cache.h>
+#include <zephyr/sys/dma_ring.h>
 #include <zephyr/logging/log.h>
 #include <soc.h>
 #include <zephyr/drivers/pinctrl.h>
@@ -252,50 +253,92 @@ static int handle_idle_state_events(struct sdhc_esp32_data *data)
 	return 0;
 }
 
+/* Mask of the owner bit in the first word of a descriptor. The descriptor is
+ * a bit field struct, so the mask is taken from a descriptor with only that
+ * bit set instead of assuming the bit position.
+ */
+static uint32_t sdmmc_desc_owner_mask(void)
+{
+	const sdmmc_desc_t owned = {.owned_by_idmac = 1};
+	uint32_t word;
+
+	memcpy(&word, &owned, sizeof(word));
+	return word;
+}
+
 static void fill_dma_descriptors(struct sdhc_esp32_data *data, size_t num_desc)
 {
+	struct dma_ring ring;
+	const size_t first = data->s_cur_transfer.next_desc;
+	size_t filled = 0;
+
+	dma_ring_init(&ring, SDMMC_DMA_DESC_CNT);
+
 	for (size_t i = 0; i < num_desc; ++i) {
 		if (data->s_cur_transfer.size_remaining == 0) {
-			return;
+			break;
 		}
 
 		const size_t next = data->s_cur_transfer.next_desc;
 		sdmmc_desc_t *desc = &data->s_dma_desc[next];
 
 		if (desc->owned_by_idmac) {
-			return;
+			break;
 		}
 
 		size_t size_to_fill = (data->s_cur_transfer.size_remaining < SDMMC_DMA_MAX_BUF_LEN)
 					      ? data->s_cur_transfer.size_remaining
 					      : SDMMC_DMA_MAX_BUF_LEN;
 
+		if (!((size_to_fill < 4) || ((size_to_fill % 4) == 0))) {
+			break;
+		}
+
 		bool last = size_to_fill == data->s_cur_transfer.size_remaining;
 
 		desc->last_descriptor = last;
 		desc->second_address_chained = 1;
-		desc->owned_by_idmac = 1;
 		desc->buffer1_ptr = data->s_cur_transfer.ptr;
 		desc->next_desc_ptr =
 			(last) ? NULL : &data->s_dma_desc[(next + 1) % SDMMC_DMA_DESC_CNT];
-
-		if (!((size_to_fill < 4) || ((size_to_fill % 4) == 0))) {
-			return;
-		}
-
 		desc->buffer1_size = (size_to_fill + 3) & (~3);
 
 		data->s_cur_transfer.size_remaining -= size_to_fill;
 		data->s_cur_transfer.ptr += size_to_fill;
 		data->s_cur_transfer.next_desc =
 			(data->s_cur_transfer.next_desc + 1) % SDMMC_DMA_DESC_CNT;
+		++filled;
 
 		LOG_DBG("fill %d desc=%d rem=%d next=%d last=%d sz=%d", num_desc, next,
 			data->s_cur_transfer.size_remaining, data->s_cur_transfer.next_desc,
 			desc->last_descriptor, desc->buffer1_size);
+	}
+
+	if (filled == 0) {
+		return;
+	}
+
+	/* Every field is written: hand the descriptors to the DMA engine, the
+	 * first one last. The descriptor is read as a 32-bit word at its start;
+	 * this build uses -fno-strict-aliasing, and the first bit field of the
+	 * struct is a 32-bit unit.
+	 */
+	dma_ring_give_batch(&ring, data->s_dma_desc, sizeof(sdmmc_desc_t), first, filled,
+			    0, sdmmc_desc_owner_mask());
+
+	/* Write back the later descriptors first and the first one last.
+	 * Eviction can still write an owner bit back early: the IDMAC then
+	 * suspends at a descriptor the host still owns in memory, and the
+	 * poll demand after the refill restarts it.
+	 */
+	for (size_t i = filled; i-- > 1;) {
+		sdmmc_desc_t *desc = &data->s_dma_desc[(first + i) % SDMMC_DMA_DESC_CNT];
 
 		sys_cache_data_flush_range(desc, sizeof(sdmmc_desc_t));
 	}
+	dma_ring_fence();
+	sys_cache_data_flush_range(&data->s_dma_desc[first], sizeof(sdmmc_desc_t));
+	dma_ring_fence();
 }
 
 static void sdmmc_host_dma_resume(sdmmc_dev_t *sdio_hw)
@@ -753,10 +796,11 @@ static int sdmmc_host_do_transaction(const struct device *dev, int slot,
 		data->s_cur_transfer.desc_remaining =
 			(cmdinfo->datalen + SDMMC_DMA_MAX_BUF_LEN - 1) / SDMMC_DMA_MAX_BUF_LEN;
 
+		/* the data goes to memory before the descriptors that name it */
+		sys_cache_data_flush_range(cmdinfo->data, cmdinfo->datalen);
+
 		/* prepare descriptors */
 		fill_dma_descriptors(data, SDMMC_DMA_DESC_CNT);
-
-		sys_cache_data_flush_range(cmdinfo->data, cmdinfo->datalen);
 
 		/* write transfer info into hardware */
 		sdmmc_host_dma_prepare(sdio_hw, &data->s_dma_desc[0], cmdinfo->blklen,
