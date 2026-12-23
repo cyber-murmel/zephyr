@@ -1,0 +1,4 @@
+tests:
+  drivers.udc.dwc2_desc.unit:
+    tags: usb
+    type: unit
