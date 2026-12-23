@@ -1,0 +1,21 @@
+common:
+  platform_allow:
+    - native_sim
+    - native_sim/native/64
+  integration_platforms:
+    - native_sim
+  tags: usb
+tests:
+  usb.cdc_ncm.rx_copy_0:
+    extra_configs:
+      - CONFIG_USBD_CDC_NCM_RX_COPY_SIZE=0
+  usb.cdc_ncm.rx_copy_256:
+    extra_configs:
+      - CONFIG_USBD_CDC_NCM_RX_COPY_SIZE=256
+  usb.cdc_ncm.build_options:
+    build_only: true
+    extra_configs:
+      - CONFIG_USBD_CDC_NCM_SEND_MAX_DGRAM_PER_NTB=4
+      - CONFIG_USBD_CDC_NCM_SEND_NTB_MAX_SIZE=8192
+      - CONFIG_USBD_CDC_NCM_RECV_NTB_MAX_SIZE=4096
+      - CONFIG_USBD_CDC_NCM_RX_COPY_SIZE=512
