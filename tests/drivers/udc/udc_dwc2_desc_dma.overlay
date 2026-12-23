@@ -1,0 +1,9 @@
+/*
+ * Copyright The Zephyr Project Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+zephyr_udc0: &usb_otg {
+	status = "okay";
+	g-tx-fifo-size = <16 128 288 128 16 16 16>;
+};

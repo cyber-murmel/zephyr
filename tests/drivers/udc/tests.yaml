@@ -29,3 +29,10 @@ tests:
       - native_sim/native/64
     integration_platforms:
       - native_sim/native/64
+  drivers.usb.udc.dwc2_desc_dma.build_only:
+    build_only: true
+    extra_args:
+      - EXTRA_DTC_OVERLAY_FILE="udc_dwc2_desc_dma.overlay"
+      - CONFIG_UDC_DWC2_DESC_DMA=y
+    platform_allow:
+      - esp32s31_function_coreboard/esp32s31/hpcore
