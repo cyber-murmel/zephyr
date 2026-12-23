@@ -1,0 +1,8 @@
+tests:
+  libraries.dma_ring:
+    tags:
+      - dma_ring
+    integration_platforms:
+      - native_sim
+      - native_sim/native/64
+      - qemu_cortex_m3

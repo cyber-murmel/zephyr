@@ -942,6 +942,10 @@ New APIs and options
     API for hardware that generates and captures timed digital edges on a
     GPIO line.
 
+* DMA descriptor ring
+
+  * :c:struct:`dma_ring` and its helpers (see :ref:`dma_ring`)
+
 * Ring buffer
 
   * :c:struct:`sys_ringq` (see :ref:`fixed_size_ringq_api`)
