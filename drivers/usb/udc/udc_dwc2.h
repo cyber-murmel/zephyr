@@ -163,6 +163,8 @@ struct udc_dwc2_data {
 	struct dwc2_ep0_state ep0;
 	/* Lists that failed (IN on bits 0-15, OUT on bits 16-31) */
 	atomic_t desc_err;
+	/* IN endpoints whose buffer ends at EPDISBLD (bit = endpoint number), interrupt handler */
+	atomic_t in_bna;
 	/* IN lists started since the TX FIFO was last flushed (bit = endpoint number) */
 	atomic_t fifo_dirty;
 #endif

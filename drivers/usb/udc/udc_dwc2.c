@@ -19,6 +19,7 @@
 #include <zephyr/sys/minmax.h>
 #include <zephyr/sys/sys_io.h>
 #include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/dma_ring.h>
 #include <zephyr/drivers/usb/udc.h>
 #include <zephyr/usb/usb_ch9.h>
 #include <usb_dwc2_hw.h>
@@ -248,6 +249,34 @@ static int dwc2_flush_tx_fifo(const struct device *dev, const uint8_t fnum)
 	return dwc2_wait_for_flush(grstctl_reg, USB_DWC2_GRSTCTL_TXFFLSH);
 }
 
+/*
+ * Flush from the thread or the interrupt handler without the lock held. With descriptor lists
+ * the two share GRSTCTL, so the lock makes the bounded flush of one wait for the other.
+ */
+#ifdef CONFIG_UDC_DWC2_DESC_DMA
+static int dwc2_flush_tx_fifo_serial(const struct device *dev, const uint8_t fnum)
+{
+	struct udc_dwc2_data *const priv = udc_get_private(dev);
+	k_spinlock_key_t key;
+	int err;
+
+	if (!dwc2_in_desc_dma_mode(dev)) {
+		return dwc2_flush_tx_fifo(dev, fnum);
+	}
+
+	key = k_spin_lock(&priv->lock);
+	err = dwc2_flush_tx_fifo(dev, fnum);
+	k_spin_unlock(&priv->lock, key);
+
+	return err;
+}
+#else
+static ALWAYS_INLINE int dwc2_flush_tx_fifo_serial(const struct device *dev, const uint8_t fnum)
+{
+	return dwc2_flush_tx_fifo(dev, fnum);
+}
+#endif
+
 /* Enable/disable endpoint interrupt */
 static void dwc2_set_epint(const struct device *dev,
 			   struct udc_ep_config *const cfg, const bool enabled)
@@ -352,6 +381,7 @@ static void dwc2_desc_reset(const struct device *dev)
 
 	sys_cache_data_flush_range(mem, sizeof(*mem));
 	atomic_set(&priv->desc_err, 0);
+	atomic_set(&priv->in_bna, 0);
 	atomic_set(&priv->fifo_dirty, 0);
 }
 #else
@@ -365,6 +395,561 @@ static inline bool dwc2_desc_ep_supported(struct udc_ep_config *const cfg)
 static inline void dwc2_desc_reset(const struct device *dev)
 {
 	ARG_UNUSED(dev);
+}
+#endif
+
+#ifdef CONFIG_UDC_DWC2_DESC_DMA
+/* Reads of NAKSTS after SNAK before the FIFO flush is given up */
+#define DWC2_DESC_NAK_POLLS	1000U
+/* Microseconds an IN endpoint may take to clear EPENA after its last list */
+#define DWC2_DESC_START_WAIT_US	1000U
+
+/* Buffer address first, then the owner word, then the line goes to memory for the core */
+static void dwc2_desc_publish(struct dwc2_desc_line *const line, const void *const buf,
+			      const uint32_t status)
+{
+	line->d.buf = (uint32_t)(uintptr_t)buf;
+	dma_ring_give(&line->d.status, status);
+	sys_cache_data_flush_range(line, sizeof(*line));
+	dma_ring_fence();
+}
+
+static uint32_t dwc2_desc_status(struct dwc2_desc_line *const line)
+{
+	sys_cache_data_invd_range(line, sizeof(*line));
+
+	return dma_ring_take(&line->d.status);
+}
+
+/* Bit is the endpoint number for IN and 16 + number for OUT, like xfer_finished */
+static void dwc2_desc_finish(struct udc_dwc2_data *const priv, const uint8_t bit)
+{
+	atomic_set_bit(&priv->xfer_finished, bit);
+	k_event_post(&priv->ep_disabled, BIT(bit));
+	k_event_post(&priv->drv_evt, BIT(DWC2_DRV_EVT_EP_FINISHED));
+}
+
+static void dwc2_desc_fail(struct udc_dwc2_data *const priv, const uint8_t bit)
+{
+	atomic_or(&priv->desc_err, BIT(bit));
+	dwc2_desc_finish(priv, bit);
+}
+
+static bool dwc2_desc_err_take(struct udc_dwc2_data *const priv, const uint8_t bit)
+{
+	return atomic_test_and_clear_bit(&priv->desc_err, bit);
+}
+
+/* Also drops the mark of an IN buffer that ended at EPDISBLD, nobody waits for it any more */
+static void dwc2_desc_err_clear(struct udc_dwc2_data *const priv, const uint32_t bits)
+{
+	atomic_and(&priv->desc_err, ~bits);
+	atomic_and(&priv->in_bna, ~bits);
+}
+
+static void dwc2_desc_fifo_clean(struct udc_dwc2_data *const priv, const uint8_t ep_idx)
+{
+	atomic_and(&priv->fifo_dirty, ~BIT(ep_idx));
+}
+
+/* EPENA and EPDIS as read would be written back: a list that just completed would start again */
+static uint32_t dwc2_desc_depctl_or(struct udc_dwc2_data *const priv, const mem_addr_t reg,
+				    const uint32_t bits)
+{
+	k_spinlock_key_t key = k_spin_lock(&priv->lock);
+	uint32_t depctl = (sys_read32(reg) & ~(USB_DWC2_DEPCTL_EPENA | USB_DWC2_DEPCTL_EPDIS)) |
+			  bits;
+
+	sys_write32(depctl, reg);
+	k_spin_unlock(&priv->lock, key);
+
+	return depctl;
+}
+
+/*
+ * Is no list finished, so that a BNA is not explained by a completion? DEPCTL is read before
+ * DEPINT: a list that completes between the reads shows XFERCOMPL, while the other order shows
+ * a BNA without completion for a list that finished.
+ */
+static bool dwc2_desc_bna_unexplained(const mem_addr_t depctl_reg, const mem_addr_t depint_reg,
+				      const uint32_t xfercompl, uint32_t *const depctl)
+{
+	*depctl = sys_read32(depctl_reg);
+
+	return (sys_read32(depint_reg) & xfercompl) == 0U;
+}
+
+/* Starts one list for an IN transfer, never waits. Can be called from ISR context. */
+static int dwc2_desc_in_start(const struct device *dev, struct udc_ep_config *const cfg,
+			      struct net_buf *const buf)
+{
+	struct usb_dwc2_reg *const base = dwc2_get_base(dev);
+	struct udc_dwc2_data *const priv = udc_get_private(dev);
+	const uint8_t ep_idx = USB_EP_GET_IDX(cfg->addr);
+	const uint16_t mps = udc_mps_ep_size(cfg);
+	const uint32_t nbytes = dwc2_desc_in_nbytes(buf->len, mps);
+	mem_addr_t diepctl_reg = (mem_addr_t)&base->in_ep[ep_idx].diepctl;
+	struct dwc2_desc_line *line;
+	k_spinlock_key_t key;
+	uint32_t diepctl;
+
+	if (!dwc2_desc_ep_supported(cfg) ||
+	    (nbytes != 0U && !dwc2_dma_buffer_ok_to_use(dev, buf->data, nbytes, mps))) {
+		return -ENOTSUP;
+	}
+
+	line = &priv->desc->in[ep_idx];
+
+	key = k_spin_lock(&priv->lock);
+
+	diepctl = sys_read32(diepctl_reg);
+	if ((diepctl & USB_DWC2_DEPCTL_USBACTEP) == 0U) {
+		k_spin_unlock(&priv->lock, key);
+		return -ENOENT;
+	}
+
+	/* The list of a running transfer must not be replaced */
+	if ((diepctl & USB_DWC2_DEPCTL_EPENA) != 0U) {
+		k_spin_unlock(&priv->lock, key);
+		return -EBUSY;
+	}
+
+	priv->tx_len[ep_idx] = nbytes;
+	dwc2_desc_publish(line, buf->data, dwc2_desc_in_status(nbytes, mps));
+
+	/* Before the endpoint is enabled: the interrupt handler may post the
+	 * event as soon as the transfer runs.
+	 */
+	k_event_clear(&priv->ep_disabled, BIT(ep_idx));
+	atomic_and(&priv->in_bna, ~BIT(ep_idx));
+	sys_write32((uint32_t)(uintptr_t)line, (mem_addr_t)&base->in_ep[ep_idx].diepdma);
+	/* A BNA of an earlier list must not stop this one */
+	sys_write32(USB_DWC2_DIEPINT_BNAINTR, (mem_addr_t)&base->in_ep[ep_idx].diepint);
+
+	/* The core may fetch data into the FIFO from the moment EPENA is set */
+	atomic_or(&priv->fifo_dirty, BIT(ep_idx));
+	diepctl |= USB_DWC2_DEPCTL_EPENA;
+	if (cfg->addr != USB_CONTROL_EP_IN) {
+		diepctl |= USB_DWC2_DEPCTL_CNAK;
+	} else {
+		/* STALL as read would be set again if the core cleared it for a SETUP just now */
+		diepctl &= ~USB_DWC2_DEPCTL_STALL;
+	}
+	sys_write32(diepctl, diepctl_reg);
+
+	k_spin_unlock(&priv->lock, key);
+
+	return 0;
+}
+
+/* Completion of an IN list in the interrupt handler: false when the list failed */
+static bool dwc2_desc_in_done(const struct device *dev, const uint8_t ep_idx)
+{
+	struct udc_dwc2_data *const priv = udc_get_private(dev);
+	k_spinlock_key_t key;
+	uint32_t status;
+
+	if (!dwc2_in_desc_dma_mode(dev) || ep_idx >= CONFIG_UDC_DWC2_DESC_DMA_EPS) {
+		return true;
+	}
+
+	key = k_spin_lock(&priv->lock);
+	status = dwc2_desc_status(&priv->desc->in[ep_idx]);
+	k_spin_unlock(&priv->lock, key);
+
+	if (!dwc2_desc_done_ok(status)) {
+		priv->tx_len[ep_idx] = 0U;
+		atomic_or(&priv->desc_err, BIT(ep_idx));
+		return false;
+	}
+
+	/* A BNA that was reported for this list is moot now, the mark stays for EPDISBLD */
+	atomic_and(&priv->desc_err, ~BIT(ep_idx));
+
+	return true;
+}
+
+/* Ends the transfer at the head of the queue with an error, thread context */
+static void dwc2_desc_in_fail(const struct device *dev, struct udc_ep_config *const cfg)
+{
+	struct net_buf *buf = udc_buf_get(cfg);
+
+	udc_ep_set_busy(cfg, false);
+	if (buf != NULL && udc_submit_ep_event(dev, buf, -EIO) != 0) {
+		LOG_ERR("Failed to submit endpoint event");
+	}
+}
+
+/*
+ * Thread context: the endpoint may need a moment to clear EPENA after the last list. Returns
+ * the error of dwc2_desc_in_start(), the buffer stays with the caller.
+ */
+static int dwc2_desc_in_start_wait(const struct device *dev, struct udc_ep_config *const cfg,
+				   struct net_buf *const buf)
+{
+	int err = dwc2_desc_in_start(dev, cfg, buf);
+
+	for (uint32_t i = 0U; i < DWC2_DESC_START_WAIT_US && err == -EBUSY; i++) {
+		k_busy_wait(1);
+		err = dwc2_desc_in_start(dev, cfg, buf);
+	}
+
+	return err;
+}
+
+/* Start again, or end the transfer at the head of the queue with an error once */
+static int dwc2_desc_in_restart(const struct device *dev, struct udc_ep_config *const cfg,
+				struct net_buf *const buf)
+{
+	int err = dwc2_desc_in_start_wait(dev, cfg, buf);
+
+	if (err != 0) {
+		LOG_ERR("Failed to restart ep 0x%02x (err: %d)", cfg->addr, err);
+		dwc2_desc_in_fail(dev, cfg);
+	}
+
+	return err;
+}
+
+/* An OUT transfer that cannot start ends in the thread with an error */
+static void dwc2_desc_out_fail(const struct device *dev, const uint8_t ep_idx)
+{
+	struct udc_dwc2_data *const priv = udc_get_private(dev);
+
+	dwc2_desc_fail(priv, 16U + ep_idx);
+}
+
+/* Starts one list for an OUT transfer. Can be called from ISR context. */
+static void dwc2_desc_out_start(const struct device *dev, struct net_buf *const buf,
+				struct udc_ep_config *const cfg)
+{
+	struct usb_dwc2_reg *const base = dwc2_get_base(dev);
+	struct udc_dwc2_data *const priv = udc_get_private(dev);
+	const uint8_t ep_idx = USB_EP_GET_IDX(cfg->addr);
+	mem_addr_t doepctl_reg = (mem_addr_t)&base->out_ep[ep_idx].doepctl;
+	const uint16_t mps = udc_mps_ep_size(cfg);
+	uint32_t nbytes = dwc2_desc_out_nbytes(net_buf_tailroom(buf), mps);
+	void *const data = net_buf_tail(buf);
+	struct dwc2_desc_line *line;
+	k_spinlock_key_t key;
+
+	/* Endpoint 0 OUT runs on lists of its own */
+	if (ep_idx == 0U || !dwc2_desc_ep_supported(cfg) || nbytes == 0U ||
+	    !dwc2_dma_buffer_ok_to_use(dev, data, nbytes, mps)) {
+		LOG_ERR("Cannot receive on ep 0x%02x", cfg->addr);
+		dwc2_desc_out_fail(dev, ep_idx);
+		return;
+	}
+
+	line = &priv->desc->out[ep_idx - 1U];
+
+	key = k_spin_lock(&priv->lock);
+
+	priv->rx_siz[ep_idx] = nbytes;
+	dwc2_desc_publish(line, data, dwc2_desc_out_status(nbytes));
+
+	/* Before the endpoint is enabled, see dwc2_desc_in_start() */
+	k_event_clear(&priv->ep_disabled, BIT(16 + ep_idx));
+	sys_write32((uint32_t)(uintptr_t)line, (mem_addr_t)&base->out_ep[ep_idx].doepdma);
+	sys_write32(USB_DWC2_DOEPINT_BNAINTR, (mem_addr_t)&base->out_ep[ep_idx].doepint);
+	sys_write32(sys_read32(doepctl_reg) | USB_DWC2_DEPCTL_EPENA | USB_DWC2_DEPCTL_CNAK,
+		    doepctl_reg);
+
+	k_spin_unlock(&priv->lock, key);
+}
+
+/*
+ * IN, interrupt context: is EPDISBLD of the endpoint handled with this status or pending? Then
+ * it ends the buffer, after the FIFO flush.
+ */
+static bool dwc2_desc_in_disabling(const struct device *dev, const uint8_t ep_idx,
+				   const uint32_t status)
+{
+	struct usb_dwc2_reg *const base = dwc2_get_base(dev);
+
+	return ((status | sys_read32((mem_addr_t)&base->in_ep[ep_idx].diepint)) &
+		USB_DWC2_DIEPINT_EPDISBLD) != 0U;
+}
+
+/*
+ * IN, interrupt context: a completion next to EPDISBLD. The mark makes EPDISBLD end the buffer
+ * after the flush, so that the thread cannot start a list that the flush would cut short.
+ */
+static bool dwc2_desc_in_defer(struct udc_dwc2_data *const priv, const uint8_t ep_idx,
+			       const bool disabling)
+{
+	if (disabling) {
+		atomic_or(&priv->in_bna, BIT(ep_idx));
+	}
+
+	return disabling;
+}
+
+/* IN, interrupt context: a disable after BNA is under way, no next list must start */
+static bool dwc2_desc_in_cut(struct udc_dwc2_data *const priv, const uint8_t ep_idx)
+{
+	return atomic_test_and_clear_bit(&priv->in_bna, ep_idx);
+}
+
+/* IN: the buffer ends at EPDISBLD with an error, after the flush */
+static void dwc2_desc_in_mark(struct udc_dwc2_data *const priv, const uint8_t ep_idx)
+{
+	atomic_or(&priv->desc_err, BIT(ep_idx));
+	atomic_or(&priv->in_bna, BIT(ep_idx));
+}
+
+/* IN: stop the transfer whose list the core could not use. False when no list runs any more. */
+static bool dwc2_desc_bna_in_disable(struct udc_dwc2_data *const priv, const mem_addr_t reg,
+				     const uint8_t ep_idx)
+{
+	k_spinlock_key_t key = k_spin_lock(&priv->lock);
+	const uint32_t depctl = sys_read32(reg);
+	uint32_t bits = USB_DWC2_DEPCTL_SNAK;
+
+	/* The list may have completed since the caller looked */
+	if ((depctl & USB_DWC2_DEPCTL_EPENA) == 0U) {
+		k_spin_unlock(&priv->lock, key);
+		return false;
+	}
+
+	if ((depctl & USB_DWC2_DEPCTL_NAKSTS) != 0U) {
+		bits |= USB_DWC2_DEPCTL_EPDIS;
+	}
+
+	dwc2_desc_in_mark(priv, ep_idx);
+	sys_write32((depctl & ~USB_DWC2_DEPCTL_EPENA) | bits, reg);
+	k_spin_unlock(&priv->lock, key);
+
+	return true;
+}
+
+/*
+ * BNA on a data endpoint: the core found no usable list. It is no error when the list
+ * completed next to it or when no transfer runs. An IN endpoint that still runs is disabled
+ * and its buffer ends at EPDISBLD, so that the buffer completes once, after the flush. An OUT
+ * endpoint cannot be disabled alone and is left to the stack.
+ */
+static __noinline void dwc2_desc_bna(const struct device *dev, const uint8_t ep_idx,
+				     const bool is_in, const bool completed, const bool disabling)
+{
+	struct usb_dwc2_reg *const base = dwc2_get_base(dev);
+	struct udc_dwc2_data *const priv = udc_get_private(dev);
+	const uint8_t bit = is_in ? ep_idx : 16U + ep_idx;
+	mem_addr_t depctl_reg = is_in ? (mem_addr_t)&base->in_ep[ep_idx].diepctl :
+					(mem_addr_t)&base->out_ep[ep_idx].doepctl;
+	mem_addr_t depint_reg = is_in ? (mem_addr_t)&base->in_ep[ep_idx].diepint :
+					(mem_addr_t)&base->out_ep[ep_idx].doepint;
+	const uint32_t xfercompl = is_in ? USB_DWC2_DIEPINT_XFERCOMPL : USB_DWC2_DOEPINT_XFERCOMPL;
+	uint32_t depctl;
+	bool ignored;
+
+	if (ep_idx == 0U || ep_idx >= CONFIG_UDC_DWC2_DESC_DMA_EPS || completed ||
+	    !dwc2_desc_bna_unexplained(depctl_reg, depint_reg, xfercompl, &depctl) ||
+	    k_event_test(&priv->ep_disabled, BIT(bit)) != 0U) {
+		return;
+	}
+
+	ignored = !is_in && (depctl & USB_DWC2_DEPCTL_EPENA) != 0U;
+	LOG_WRN_RATELIMIT("ep 0x%02x BNA, DEPCTL 0x%08x%s", ep_idx | (is_in ? USB_EP_DIR_IN : 0U),
+			  depctl, ignored ? ", ignored" : "");
+
+	if ((depctl & USB_DWC2_DEPCTL_EPENA) != 0U &&
+	    (!is_in || dwc2_desc_bna_in_disable(priv, depctl_reg, ep_idx))) {
+		return;
+	}
+
+	if (is_in && disabling) {
+		dwc2_desc_in_mark(priv, ep_idx);
+	} else {
+		dwc2_desc_fail(priv, bit);
+	}
+}
+
+/*
+ * EPDISBLD of an IN endpoint, interrupt context: the FIFO is flushed before anyone is told that
+ * the endpoint is disabled. The dirty bit goes only when the flush worked. A buffer that was
+ * marked (see dwc2_desc_bna() and dwc2_desc_in_defer()) ends here, once, after the flush; the
+ * thread fails it when its list was bad.
+ */
+static __noinline void dwc2_desc_in_disabled(const struct device *dev, const uint8_t ep_idx,
+					     const uint32_t diepctl)
+{
+	struct udc_dwc2_data *const priv = udc_get_private(dev);
+	const bool ends = atomic_test_and_clear_bit(&priv->in_bna, ep_idx);
+
+	if (dwc2_flush_tx_fifo_serial(dev, usb_dwc2_get_depctl_txfnum(diepctl)) == 0) {
+		dwc2_desc_fifo_clean(priv, ep_idx);
+	}
+
+	if (ends) {
+		dwc2_desc_finish(priv, ep_idx);
+	} else {
+		k_event_post(&priv->ep_disabled, BIT(ep_idx));
+	}
+}
+
+/*
+ * Idle IN endpoint: a list that ran or was cut short can have left data in the FIFO. NAK the
+ * endpoint, flush once the NAK is effective. Thread context only.
+ */
+static void dwc2_desc_in_idle_quiesce(const struct device *dev, struct udc_ep_config *const cfg,
+				      const bool stall)
+{
+	struct usb_dwc2_reg *const base = dwc2_get_base(dev);
+	struct udc_dwc2_data *const priv = udc_get_private(dev);
+	const uint8_t ep_idx = USB_EP_GET_IDX(cfg->addr);
+	mem_addr_t diepctl_reg = (mem_addr_t)&base->in_ep[ep_idx].diepctl;
+	uint32_t diepctl;
+
+	if ((atomic_get(&priv->fifo_dirty) & BIT(ep_idx)) == 0) {
+		if (stall) {
+			(void)dwc2_desc_depctl_or(priv, diepctl_reg, USB_DWC2_DEPCTL_STALL);
+		}
+		return;
+	}
+
+	(void)dwc2_desc_depctl_or(priv, diepctl_reg,
+				  USB_DWC2_DEPCTL_SNAK | (stall ? USB_DWC2_DEPCTL_STALL : 0U));
+
+	for (uint32_t i = 0U; i < DWC2_DESC_NAK_POLLS; i++) {
+		diepctl = sys_read32(diepctl_reg);
+		if ((diepctl & USB_DWC2_DEPCTL_NAKSTS) != 0U) {
+			break;
+		}
+		k_busy_wait(1);
+	}
+
+	if ((diepctl & USB_DWC2_DEPCTL_NAKSTS) == 0U) {
+		LOG_WRN("ep 0x%02x NAK not effective, flushing anyway", cfg->addr);
+	}
+
+	/* The interrupt of this NAK must not disable the next list */
+	sys_write32(USB_DWC2_DIEPINT_INEPNAKEFF, (mem_addr_t)&base->in_ep[ep_idx].diepint);
+
+	if (dwc2_flush_tx_fifo_serial(dev, usb_dwc2_get_depctl_txfnum(diepctl)) == 0) {
+		dwc2_desc_fifo_clean(priv, ep_idx);
+	}
+}
+#else
+static inline bool dwc2_desc_err_take(struct udc_dwc2_data *const priv, const uint8_t bit)
+{
+	ARG_UNUSED(priv);
+	ARG_UNUSED(bit);
+
+	return false;
+}
+
+static inline void dwc2_desc_err_clear(struct udc_dwc2_data *const priv, const uint32_t bits)
+{
+	ARG_UNUSED(priv);
+	ARG_UNUSED(bits);
+}
+
+static inline int dwc2_desc_in_start_wait(const struct device *dev,
+					  struct udc_ep_config *const cfg,
+					  struct net_buf *const buf)
+{
+	ARG_UNUSED(dev);
+	ARG_UNUSED(cfg);
+	ARG_UNUSED(buf);
+
+	return -ENOTSUP;
+}
+
+static inline void dwc2_desc_in_disabled(const struct device *dev, const uint8_t ep_idx,
+					 const uint32_t diepctl)
+{
+	ARG_UNUSED(dev);
+	ARG_UNUSED(ep_idx);
+	ARG_UNUSED(diepctl);
+}
+
+static inline int dwc2_desc_in_start(const struct device *dev, struct udc_ep_config *const cfg,
+				     struct net_buf *const buf)
+{
+	ARG_UNUSED(dev);
+	ARG_UNUSED(cfg);
+	ARG_UNUSED(buf);
+
+	return -ENOTSUP;
+}
+
+static inline bool dwc2_desc_in_done(const struct device *dev, const uint8_t ep_idx)
+{
+	ARG_UNUSED(dev);
+	ARG_UNUSED(ep_idx);
+
+	return true;
+}
+
+static inline int dwc2_desc_in_restart(const struct device *dev, struct udc_ep_config *const cfg,
+				       struct net_buf *const buf)
+{
+	ARG_UNUSED(dev);
+	ARG_UNUSED(cfg);
+	ARG_UNUSED(buf);
+
+	return -ENOTSUP;
+}
+
+static inline void dwc2_desc_in_fail(const struct device *dev, struct udc_ep_config *const cfg)
+{
+	ARG_UNUSED(dev);
+	ARG_UNUSED(cfg);
+}
+
+static inline void dwc2_desc_out_start(const struct device *dev, struct net_buf *const buf,
+				       struct udc_ep_config *const cfg)
+{
+	ARG_UNUSED(dev);
+	ARG_UNUSED(buf);
+	ARG_UNUSED(cfg);
+}
+
+static inline void dwc2_desc_bna(const struct device *dev, const uint8_t ep_idx,
+				 const bool is_in, const bool completed, const bool disabling)
+{
+	ARG_UNUSED(dev);
+	ARG_UNUSED(ep_idx);
+	ARG_UNUSED(is_in);
+	ARG_UNUSED(completed);
+	ARG_UNUSED(disabling);
+}
+
+static inline bool dwc2_desc_in_disabling(const struct device *dev, const uint8_t ep_idx,
+					  const uint32_t status)
+{
+	ARG_UNUSED(dev);
+	ARG_UNUSED(ep_idx);
+	ARG_UNUSED(status);
+
+	return false;
+}
+
+static inline bool dwc2_desc_in_defer(struct udc_dwc2_data *const priv, const uint8_t ep_idx,
+				      const bool disabling)
+{
+	ARG_UNUSED(priv);
+	ARG_UNUSED(ep_idx);
+	ARG_UNUSED(disabling);
+
+	return false;
+}
+
+static inline bool dwc2_desc_in_cut(struct udc_dwc2_data *const priv, const uint8_t ep_idx)
+{
+	ARG_UNUSED(priv);
+	ARG_UNUSED(ep_idx);
+
+	return false;
+}
+
+static inline void dwc2_desc_in_idle_quiesce(const struct device *dev,
+					     struct udc_ep_config *const cfg, const bool stall)
+{
+	ARG_UNUSED(dev);
+	ARG_UNUSED(cfg);
+	ARG_UNUSED(stall);
 }
 #endif
 
@@ -388,6 +973,10 @@ static int dwc2_tx_fifo_write(const struct device *dev,
 	uint32_t len;
 	const bool is_periodic = dwc2_ep_is_periodic(cfg);
 	const bool is_iso = dwc2_ep_is_iso(cfg);
+
+	if (dwc2_in_desc_dma_mode(dev)) {
+		return dwc2_desc_in_start(dev, cfg, buf);
+	}
 
 	if (is_iso) {
 		/* Isochronous transfers can only be programmed one
@@ -593,6 +1182,11 @@ static void dwc2_prep_rx(const struct device *dev, struct net_buf *buf,
 	uint32_t doepctl;
 	uint32_t xfersize;
 
+	if (dwc2_in_desc_dma_mode(dev)) {
+		dwc2_desc_out_start(dev, buf, cfg);
+		return;
+	}
+
 	max_xfersize = dwc2_get_oept_xfersize(dev, ep_idx);
 	max_pktcnt = dwc2_get_oept_pktctn(dev, ep_idx);
 
@@ -729,7 +1323,12 @@ static void dwc2_handle_xfer_next(const struct device *dev,
 			dwc2_clear_control_in_nak(dev);
 		}
 
-		err = dwc2_tx_fifo_write(dev, cfg, buf);
+		/* The previous list may still hold the endpoint for a moment */
+		if (dwc2_in_desc_dma_mode(dev)) {
+			err = dwc2_desc_in_start_wait(dev, cfg, buf);
+		} else {
+			err = dwc2_tx_fifo_write(dev, cfg, buf);
+		}
 
 		if (err) {
 			LOG_ERR("Failed to start write to TX FIFO, ep 0x%02x (err: %d)",
@@ -759,6 +1358,7 @@ static int dwc2_handle_evt_setup(const struct device *dev)
 	priv->ignore_ep0_nakeff = 0;
 	udc_dwc2_ep_disable(dev, cfg_in, false, true);
 	atomic_and(&priv->xfer_finished, ~(BIT(0) | BIT(16)));
+	dwc2_desc_err_clear(priv, BIT(0) | BIT(16));
 
 	udc_setup_received(dev, priv->setup);
 
@@ -768,6 +1368,8 @@ static int dwc2_handle_evt_setup(const struct device *dev)
 static inline int dwc2_handle_evt_dout(const struct device *dev,
 				       struct udc_ep_config *const cfg)
 {
+	struct udc_dwc2_data *const priv = udc_get_private(dev);
+	const bool list_failed = dwc2_desc_err_take(priv, 16U + USB_EP_GET_IDX(cfg->addr));
 	struct net_buf *buf;
 	int err = 0;
 
@@ -783,7 +1385,7 @@ static inline int dwc2_handle_evt_dout(const struct device *dev,
 
 	udc_ep_set_busy(cfg, false);
 
-	err = udc_submit_ep_event(dev, buf, 0);
+	err = udc_submit_ep_event(dev, buf, list_failed ? -EIO : 0);
 
 	return err;
 }
@@ -791,6 +1393,8 @@ static inline int dwc2_handle_evt_dout(const struct device *dev,
 static int dwc2_handle_evt_din(const struct device *dev,
 			       struct udc_ep_config *const cfg)
 {
+	struct udc_dwc2_data *const priv = udc_get_private(dev);
+	const bool list_failed = dwc2_desc_err_take(priv, USB_EP_GET_IDX(cfg->addr));
 	struct net_buf *buf;
 
 	buf = udc_buf_peek(cfg);
@@ -800,8 +1404,17 @@ static int dwc2_handle_evt_din(const struct device *dev,
 		return -ENOBUFS;
 	}
 
+	if (list_failed) {
+		dwc2_desc_in_fail(dev, cfg);
+		return -EIO;
+	}
+
 	if (buf->len) {
 		/* Looks like we failed to continue in ISR, retry */
+		if (dwc2_in_desc_dma_mode(dev)) {
+			return dwc2_desc_in_restart(dev, cfg, buf);
+		}
+
 		return dwc2_tx_fifo_write(dev, cfg, buf);
 	}
 
@@ -811,6 +1424,10 @@ static int dwc2_handle_evt_din(const struct device *dev,
 	 */
 	if (!dwc2_ep_is_iso(cfg) && udc_ep_buf_has_zlp(buf)) {
 		udc_ep_buf_clear_zlp(buf);
+		if (dwc2_in_desc_dma_mode(dev)) {
+			return dwc2_desc_in_restart(dev, cfg, buf);
+		}
+
 		return dwc2_tx_fifo_write(dev, cfg, buf);
 	}
 
@@ -1143,7 +1760,7 @@ static int dwc2_set_dedicated_fifo(const struct device *dev,
 		return -ENOMEM;
 	}
 
-	dwc2_flush_tx_fifo(dev, txfnum);
+	dwc2_flush_tx_fifo_serial(dev, txfnum);
 
 	LOG_INF("Set FIFO%u (ep 0x%02x) addr 0x%04x depth %u avail %u",
 		txfnum, cfg->addr, start, depth,
@@ -1184,7 +1801,7 @@ static int dwc2_ep_control_enable(const struct device *dev,
 	if (cfg->addr == USB_CONTROL_EP_OUT) {
 		dwc2_flush_rx_fifo(dev);
 	} else {
-		dwc2_flush_tx_fifo(dev, 0);
+		dwc2_flush_tx_fifo_serial(dev, 0);
 	}
 
 	sys_write32(dxepctl0, dxepctl0_reg);
@@ -1336,7 +1953,9 @@ static void udc_dwc2_ep_disable(const struct device *dev,
 
 	if (k_event_test(&priv->ep_disabled, BIT(ep_bit))) {
 		/* There is no active transfer, STALL if necessary */
-		if (stall) {
+		if (dwc2_in_desc_dma_mode(dev) && USB_EP_DIR_IS_IN(cfg->addr)) {
+			dwc2_desc_in_idle_quiesce(dev, cfg, stall);
+		} else if (stall) {
 			k_spinlock_key_t key = k_spin_lock(&priv->lock);
 
 			dxepctl = sys_read32(dxepctl_reg) | USB_DWC2_DEPCTL_STALL;
@@ -1545,6 +2164,7 @@ static int udc_dwc2_ep_dequeue(const struct device *dev,
 	/* Cancel pending driver thread work, the buffers are released below */
 	atomic_clear_bit(&priv->xfer_new, ep_bit);
 	atomic_clear_bit(&priv->xfer_finished, ep_bit);
+	dwc2_desc_err_clear(priv, BIT(ep_bit));
 
 	invd = dwc2_in_buffer_dma_mode(dev) && USB_EP_DIR_IS_OUT(cfg->addr);
 	for (buf = udc_buf_get(cfg); buf; buf = udc_buf_get(cfg)) {
@@ -2465,11 +3085,12 @@ static inline void dwc2_handle_rxflvl(const struct device *dev)
 }
 
 static inline void dwc2_handle_in_xfercompl(const struct device *dev,
-					    const uint8_t ep_idx)
+					    const uint8_t ep_idx, const bool disabling)
 {
 	struct udc_dwc2_data *const priv = udc_get_private(dev);
 	struct udc_ep_config *ep_cfg;
 	struct net_buf *buf;
+	bool list_ok;
 
 	ep_cfg = udc_get_ep_cfg(dev, ep_idx | USB_EP_DIR_IN);
 	buf = udc_buf_peek(ep_cfg);
@@ -2478,8 +3099,16 @@ static inline void dwc2_handle_in_xfercompl(const struct device *dev,
 		return;
 	}
 
+	list_ok = dwc2_desc_in_done(dev, ep_idx);
 	net_buf_pull(buf, priv->tx_len[ep_idx]);
-	if (buf->len  && dwc2_tx_fifo_write(dev, ep_cfg, buf) == 0) {
+
+	/* EPDISBLD ends the buffer after the flush, no list starts in between */
+	if (dwc2_desc_in_defer(priv, ep_idx, disabling)) {
+		return;
+	}
+
+	if (!dwc2_desc_in_cut(priv, ep_idx) && list_ok && buf->len &&
+	    dwc2_tx_fifo_write(dev, ep_cfg, buf) == 0) {
 		return;
 	}
 
@@ -2504,17 +3133,24 @@ static inline void dwc2_handle_iepint(const struct device *dev)
 		mem_addr_t diepctl_reg = (mem_addr_t)&base->in_ep[n].diepctl;
 		uint32_t diepint;
 		uint32_t status;
+		bool disabling;
 
 		/* Read and clear interrupt status */
 		diepint = sys_read32(diepint_reg);
 		status = diepint & diepmsk;
 		sys_write32(status, diepint_reg);
+		disabling = dwc2_in_desc_dma_mode(dev) && dwc2_desc_in_disabling(dev, n, status);
 
 		LOG_DBG("ep 0x%02x interrupt status: 0x%x",
 			n | USB_EP_DIR_IN, status);
 
 		if (status & USB_DWC2_DIEPINT_XFERCOMPL) {
-			dwc2_handle_in_xfercompl(dev, n);
+			dwc2_handle_in_xfercompl(dev, n, disabling);
+		}
+
+		if (dwc2_in_desc_dma_mode(dev) && (status & USB_DWC2_DIEPINT_BNAINTR)) {
+			dwc2_desc_bna(dev, n, true, (status & USB_DWC2_DIEPINT_XFERCOMPL) != 0U,
+				      disabling);
 		}
 
 		if (status & USB_DWC2_DIEPINT_INEPNAKEFF) {
@@ -2538,14 +3174,17 @@ static inline void dwc2_handle_iepint(const struct device *dev)
 		if (status & USB_DWC2_DIEPINT_EPDISBLD) {
 			uint32_t diepctl = sys_read32(diepctl_reg);
 
-			k_event_post(&priv->ep_disabled, BIT(n));
-
 			/* TODO: Read DIEPTSIZn here? Programming Guide suggest it to
 			 * let application know how many bytes of interrupted transfer
 			 * were transferred to the host.
 			 */
 
-			dwc2_flush_tx_fifo(dev, usb_dwc2_get_depctl_txfnum(diepctl));
+			if (dwc2_in_desc_dma_mode(dev)) {
+				dwc2_desc_in_disabled(dev, n, diepctl);
+			} else {
+				k_event_post(&priv->ep_disabled, BIT(n));
+				dwc2_flush_tx_fifo(dev, usb_dwc2_get_depctl_txfnum(diepctl));
+			}
 
 			if ((usb_dwc2_get_depctl_eptype(diepctl) == USB_DWC2_DEPCTL_EPTYPE_ISO) &&
 			    (priv->iso_in_rearm & BIT(n))) {
@@ -2572,6 +3211,53 @@ static inline void dwc2_handle_iepint(const struct device *dev)
 	sys_write32(USB_DWC2_GINTSTS_IEPINT, (mem_addr_t)&base->gintsts);
 }
 
+#ifdef CONFIG_UDC_DWC2_DESC_DMA
+/* Completion of an OUT list in the interrupt handler */
+static void dwc2_desc_out_done(const struct device *dev, struct udc_ep_config *const cfg,
+			       struct net_buf *const buf)
+{
+	struct udc_dwc2_data *const priv = udc_get_private(dev);
+	const uint8_t ep_idx = USB_EP_GET_IDX(cfg->addr);
+	const uint32_t requested = priv->rx_siz[ep_idx];
+	k_spinlock_key_t key;
+	uint32_t status;
+	uint32_t got;
+
+	if (ep_idx == 0U || ep_idx >= CONFIG_UDC_DWC2_DESC_DMA_EPS) {
+		dwc2_desc_out_fail(dev, ep_idx);
+		return;
+	}
+
+	key = k_spin_lock(&priv->lock);
+	status = dwc2_desc_status(&priv->desc->out[ep_idx - 1U]);
+	k_spin_unlock(&priv->lock, key);
+
+	if (!dwc2_desc_out_ok(requested, status)) {
+		dwc2_desc_out_fail(dev, ep_idx);
+		return;
+	}
+
+	/* Cache is invalidated in thread context after the transfer is finished */
+	got = dwc2_desc_out_got(requested, status);
+	net_buf_add(buf, got);
+
+	if (dwc2_desc_out_continues(got, net_buf_tailroom(buf), udc_mps_ep_size(cfg))) {
+		dwc2_prep_rx(dev, buf, cfg);
+		return;
+	}
+
+	dwc2_desc_finish(priv, 16U + ep_idx);
+}
+#else
+static inline void dwc2_desc_out_done(const struct device *dev, struct udc_ep_config *const cfg,
+				      struct net_buf *const buf)
+{
+	ARG_UNUSED(dev);
+	ARG_UNUSED(cfg);
+	ARG_UNUSED(buf);
+}
+#endif
+
 static inline void dwc2_handle_out_xfercompl(const struct device *dev,
 					     const uint8_t ep_idx)
 {
@@ -2589,6 +3275,11 @@ static inline void dwc2_handle_out_xfercompl(const struct device *dev,
 	if (!buf) {
 		LOG_ERR("No buffer for ep 0x%02x", ep_cfg->addr);
 		udc_submit_event(dev, UDC_EVT_ERROR, -ENOBUFS);
+		return;
+	}
+
+	if (dwc2_in_desc_dma_mode(dev)) {
+		dwc2_desc_out_done(dev, ep_cfg, buf);
 		return;
 	}
 
@@ -2710,6 +3401,11 @@ static inline void dwc2_handle_oepint(const struct device *dev)
 
 		if (status & USB_DWC2_DOEPINT_XFERCOMPL) {
 			dwc2_handle_out_xfercompl(dev, n);
+		}
+
+		if (dwc2_in_desc_dma_mode(dev) && (status & USB_DWC2_DOEPINT_BNAINTR)) {
+			dwc2_desc_bna(dev, n, false, (status & USB_DWC2_DOEPINT_XFERCOMPL) != 0U,
+				      false);
 		}
 
 		if (status & USB_DWC2_DOEPINT_EPDISBLD) {
@@ -3071,6 +3767,7 @@ static void dwc2_handle_hibernation_exit(const struct device *dev,
 		/* Clear all pending transfers */
 		atomic_clear(&priv->xfer_new);
 		atomic_clear(&priv->xfer_finished);
+		dwc2_desc_err_clear(priv, UINT32_MAX);
 		dwc2_on_bus_reset(dev);
 	} else {
 		/* Resume any pending transfer handling */
@@ -3087,7 +3784,7 @@ static void dwc2_handle_hibernation_exit(const struct device *dev,
 		unsigned int fifo = find_lsb_set(priv->pending_tx_flush) - 1;
 
 		priv->pending_tx_flush &= ~BIT(fifo);
-		dwc2_flush_tx_fifo(dev, fifo);
+		dwc2_flush_tx_fifo_serial(dev, fifo);
 	}
 
 	if (dwc2_in_buffer_dma_mode(dev) &&
