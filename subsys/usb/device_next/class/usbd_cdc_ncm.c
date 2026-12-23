@@ -846,9 +846,9 @@ static int cdc_ncm_tx_kick(struct usbd_class_data *const c_data,
 	ntb->nth.wSequence = sys_cpu_to_le16(++data->tx_seq);
 	ntb->nth.wBlockLength = sys_cpu_to_le16(buf->len);
 
-	if (cdc_ncm_ntb_needs_zlp(buf->len, cdc_ncm_get_bulk_in_mps(c_data))) {
-		udc_ep_buf_set_zlp(buf);
-	}
+	/* Assigned, not only set: a kept NTB grew since the last kick. */
+	udc_get_buf_info(buf)->zlp =
+		cdc_ncm_ntb_needs_zlp(buf->len, cdc_ncm_get_bulk_in_mps(c_data));
 
 	data->tx_inflight++;
 	ret = usbd_ep_enqueue(c_data, buf);
