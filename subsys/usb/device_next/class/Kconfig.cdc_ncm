@@ -30,10 +30,14 @@ config USBD_CDC_NCM_RECV_NTB_MAX_SIZE
 
 config USBD_CDC_NCM_SEND_NTB_MAX_SIZE
 	int "Max size of a sent NTB"
-	range 2048 65535
+	range 2048 16384
 	default 2048
 	help
-	  Largest IN NTB (dwNtbInMaxSize) the device sends, in bytes.
+	  Largest IN NTB (dwNtbInMaxSize) the device sends, in bytes. The
+	  limit is what a Linux host accepts by default: it reduces a larger
+	  size with SET_NTB_INPUT_SIZE, which the class ignores, so the
+	  device would send NTBs of the full size without the host expecting
+	  them to end there.
 
 config USBD_CDC_NCM_SEND_MAX_DGRAM_PER_NTB
 	int "Max number of sent datagrams per NTB"
