@@ -167,6 +167,8 @@ struct udc_dwc2_data {
 	atomic_t in_bna;
 	/* IN lists started since the TX FIFO was last flushed (bit = endpoint number) */
 	atomic_t fifo_dirty;
+	/* A SETUP packet arrived that the thread has not taken yet, guarded by lock */
+	bool ep0_setup_new;
 #endif
 };
 

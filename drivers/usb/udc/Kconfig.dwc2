@@ -29,7 +29,7 @@ config UDC_DWC2_HAS_DESC_DMA
 	  The core is built with descriptor DMA and the driver supports it on this SoC.
 
 config UDC_DWC2_DESC_DMA
-	bool
+	bool "DWC2 descriptor DMA mode"
 	depends on UDC_DWC2_DMA && UDC_DWC2_HAS_DESC_DMA
 	help
 	  Run all endpoints of the core on descriptor lists instead of buffer DMA. One list
