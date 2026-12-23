@@ -1015,26 +1015,29 @@ static int ncm_send_notification_sequence(const struct device *dev)
 
 	/* Speed change must be sent first, chapter 7.1 */
 	if (data->if_state == IF_STATE_INIT) {
+		/* The request may complete before the enqueue call returns */
+		data->if_state = IF_STATE_SPEED_CHANGE_SUBMITTED;
 		ret = cdc_ncm_send_speed_change(dev);
 		if (ret < 0) {
 			LOG_INF("Cannot send %s (%d)", "speed change", ret);
+			data->if_state = IF_STATE_INIT;
 			return ret;
 		}
 
 		LOG_INF("Speed change submitted");
-		data->if_state = IF_STATE_SPEED_CHANGE_SUBMITTED;
 		return -EAGAIN;
 	}
 
 	if (data->if_state == IF_STATE_SPEED_CHANGE_SENT) {
+		data->if_state = IF_STATE_CONNECTION_STATUS_SUBMITTED;
 		ret = cdc_ncm_send_connected(dev, true);
 		if (ret < 0) {
 			LOG_INF("Cannot send %s (%d)", "connected status", ret);
+			data->if_state = IF_STATE_SPEED_CHANGE_SENT;
 			return ret;
 		}
 
 		LOG_INF("Connected status submitted");
-		data->if_state = IF_STATE_CONNECTION_STATUS_SUBMITTED;
 		return -EAGAIN;
 	}
 
