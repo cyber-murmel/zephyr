@@ -196,17 +196,35 @@ static uint32_t dwc2_get_oept_xfersize(const struct device *dev, const uint32_t 
 	}
 }
 
-static void dwc2_flush_rx_fifo(const struct device *dev)
+/* Wait for the core to clear a FIFO flush bit. Also called with the lock held and
+ * from the interrupt handler, so it is bounded like dwc2_wait_for_bit().
+ */
+static int dwc2_wait_for_flush(mem_addr_t addr, uint32_t bit)
+{
+	k_timepoint_t timeout = sys_timepoint_calc(K_MSEC(100));
+
+	while ((sys_read32(addr) & bit) != 0U) {
+		if (sys_timepoint_expired(timeout)) {
+			LOG_ERR("Timeout waiting for flush 0x%08X at 0x%08X",
+				bit, (uint32_t)addr);
+			return -ETIMEDOUT;
+		}
+	}
+
+	return 0;
+}
+
+static int dwc2_flush_rx_fifo(const struct device *dev)
 {
 	struct usb_dwc2_reg *const base = dwc2_get_base(dev);
 	mem_addr_t grstctl_reg = (mem_addr_t)&base->grstctl;
 
 	sys_write32(USB_DWC2_GRSTCTL_RXFFLSH, grstctl_reg);
-	while (sys_read32(grstctl_reg) & USB_DWC2_GRSTCTL_RXFFLSH) {
-	}
+
+	return dwc2_wait_for_flush(grstctl_reg, USB_DWC2_GRSTCTL_RXFFLSH);
 }
 
-static void dwc2_flush_tx_fifo(const struct device *dev, const uint8_t fnum)
+static int dwc2_flush_tx_fifo(const struct device *dev, const uint8_t fnum)
 {
 	struct usb_dwc2_reg *const base = dwc2_get_base(dev);
 	mem_addr_t grstctl_reg = (mem_addr_t)&base->grstctl;
@@ -215,8 +233,8 @@ static void dwc2_flush_tx_fifo(const struct device *dev, const uint8_t fnum)
 	grstctl = usb_dwc2_set_grstctl_txfnum(fnum) | USB_DWC2_GRSTCTL_TXFFLSH;
 
 	sys_write32(grstctl, grstctl_reg);
-	while (sys_read32(grstctl_reg) & USB_DWC2_GRSTCTL_TXFFLSH) {
-	}
+
+	return dwc2_wait_for_flush(grstctl_reg, USB_DWC2_GRSTCTL_TXFFLSH);
 }
 
 /* Enable/disable endpoint interrupt */
