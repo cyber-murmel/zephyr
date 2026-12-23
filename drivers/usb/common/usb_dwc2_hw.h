@@ -1035,6 +1035,12 @@ USB_DWC2_GET_FIELD_DEFINE(dcfg_devspd, DCFG_DEVSPD)
 USB_DWC2_GET_FIELD_DEFINE(dctl_tstctl, DCTL_TSTCTL)
 USB_DWC2_SET_FIELD_DEFINE(dctl_tstctl, DCTL_TSTCTL)
 
+/* DCTL.GMC: packets per frame in descriptor DMA mode (0 is invalid there) */
+#define USB_DWC2_DCTL_GMC_POS			13UL
+#define USB_DWC2_DCTL_GMC_MASK			(0x3UL << USB_DWC2_DCTL_GMC_POS)
+
+USB_DWC2_SET_FIELD_DEFINE(dctl_gmc, DCTL_GMC)
+
 /* Device status register */
 #define USB_DWC2_DSTS				0x0808UL
 #define USB_DWC2_DSTS_DEVLNSTS_POS		22UL
@@ -1367,6 +1373,42 @@ USB_DWC2_SET_FIELD_DEFINE(pcgcctl_restorevalue, PCGCCTL_RESTOREVALUE)
 #define USB_DWC2_DTXFSTS_INEPTXFSPCAVAIL_MASK	0xFFFFUL
 
 USB_DWC2_GET_FIELD_DEFINE(dtxfsts_ineptxfspcavail, DTXFSTS_INEPTXFSPCAVAIL)
+
+/*
+ * Scatter-gather (descriptor) DMA: one descriptor is a status quadlet and a
+ * buffer pointer, DWORD aligned. The status quadlet is written by the
+ * application (Host Ready) and by the core (the rest).
+ */
+#define USB_DWC2_DMA_DESC_BS_POS		30UL
+#define USB_DWC2_DMA_DESC_BS_MASK		(0x3UL << USB_DWC2_DMA_DESC_BS_POS)
+#define USB_DWC2_DMA_DESC_BS_HOST_READY		0UL
+#define USB_DWC2_DMA_DESC_BS_DMA_BUSY		1UL
+#define USB_DWC2_DMA_DESC_BS_DMA_DONE		2UL
+#define USB_DWC2_DMA_DESC_BS_HOST_BUSY		3UL
+#define USB_DWC2_DMA_DESC_STS_POS		28UL
+#define USB_DWC2_DMA_DESC_STS_MASK		(0x3UL << USB_DWC2_DMA_DESC_STS_POS)
+#define USB_DWC2_DMA_DESC_STS_BUFERR		3UL
+#define USB_DWC2_DMA_DESC_L_POS			27UL
+#define USB_DWC2_DMA_DESC_L			BIT(USB_DWC2_DMA_DESC_L_POS)
+#define USB_DWC2_DMA_DESC_SP_POS		26UL
+#define USB_DWC2_DMA_DESC_SP			BIT(USB_DWC2_DMA_DESC_SP_POS)
+#define USB_DWC2_DMA_DESC_IOC_POS		25UL
+#define USB_DWC2_DMA_DESC_IOC			BIT(USB_DWC2_DMA_DESC_IOC_POS)
+#define USB_DWC2_DMA_DESC_SR_POS		24UL
+#define USB_DWC2_DMA_DESC_SR			BIT(USB_DWC2_DMA_DESC_SR_POS)
+#define USB_DWC2_DMA_DESC_NBYTES_POS		0UL
+#define USB_DWC2_DMA_DESC_NBYTES_MASK		0xFFFFUL
+
+USB_DWC2_GET_FIELD_DEFINE(dma_desc_bs, DMA_DESC_BS)
+USB_DWC2_SET_FIELD_DEFINE(dma_desc_bs, DMA_DESC_BS)
+USB_DWC2_GET_FIELD_DEFINE(dma_desc_sts, DMA_DESC_STS)
+USB_DWC2_GET_FIELD_DEFINE(dma_desc_nbytes, DMA_DESC_NBYTES)
+USB_DWC2_SET_FIELD_DEFINE(dma_desc_nbytes, DMA_DESC_NBYTES)
+
+struct usb_dwc2_dma_desc {
+	uint32_t status;
+	uint32_t buf;
+};
 
 #ifdef __cplusplus
 }
