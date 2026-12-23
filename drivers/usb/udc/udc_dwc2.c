@@ -1272,8 +1272,11 @@ static void udc_dwc2_ep_disable(const struct device *dev,
 	if (k_event_test(&priv->ep_disabled, BIT(ep_bit))) {
 		/* There is no active transfer, STALL if necessary */
 		if (stall) {
-			dxepctl |= USB_DWC2_DEPCTL_STALL;
+			k_spinlock_key_t key = k_spin_lock(&priv->lock);
+
+			dxepctl = sys_read32(dxepctl_reg) | USB_DWC2_DEPCTL_STALL;
 			sys_write32(dxepctl, dxepctl_reg);
+			k_spin_unlock(&priv->lock, key);
 		}
 
 		/* Do not start pending transfers (if any) */
@@ -1296,7 +1299,9 @@ static void udc_dwc2_ep_disable(const struct device *dev,
 
 		/* Endpoint gets disabled in GOUTNAKEFF handler */
 	} else {
-		dxepctl |= USB_DWC2_DEPCTL_SNAK;
+		k_spinlock_key_t key = k_spin_lock(&priv->lock);
+
+		dxepctl = sys_read32(dxepctl_reg) | USB_DWC2_DEPCTL_SNAK;
 		if (stall) {
 			/* For IN endpoints STALL is set in addition to SNAK */
 			dxepctl |= USB_DWC2_DEPCTL_STALL;
@@ -1311,6 +1316,7 @@ static void udc_dwc2_ep_disable(const struct device *dev,
 		}
 
 		sys_write32(dxepctl, dxepctl_reg);
+		k_spin_unlock(&priv->lock, key);
 
 		/* Endpoint gets disabled in INEPNAKEFF handler */
 	}
@@ -1389,12 +1395,15 @@ static int udc_dwc2_ep_clear_halt(const struct device *dev,
 {
 	struct udc_dwc2_data *const priv = udc_get_private(dev);
 	mem_addr_t dxepctl_reg = dwc2_get_dxepctl_reg(dev, cfg->addr);
+	k_spinlock_key_t key;
 	uint32_t dxepctl;
 
+	key = k_spin_lock(&priv->lock);
 	dxepctl = sys_read32(dxepctl_reg);
 	dxepctl &= ~USB_DWC2_DEPCTL_STALL;
 	dxepctl |= USB_DWC2_DEPCTL_SETD0PID;
 	sys_write32(dxepctl, dxepctl_reg);
+	k_spin_unlock(&priv->lock, key);
 
 	LOG_DBG("Clear halt ep 0x%02x", cfg->addr);
 	cfg->stat.halted = false;
