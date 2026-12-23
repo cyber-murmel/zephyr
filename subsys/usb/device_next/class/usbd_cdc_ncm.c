@@ -852,7 +852,15 @@ static int cdc_ncm_tx_kick(struct usbd_class_data *const c_data,
 
 	data->tx_inflight++;
 	ret = usbd_ep_enqueue(c_data, buf);
-	if (ret) {
+	if (ret == -EPERM) {
+		/* usbd_ep_enqueue() refuses transfers while the bus is suspended. The NTB with
+		 * its datagrams is kept: resumed() queues it, drop() frees it on alternate 0,
+		 * bus reset and disable.
+		 */
+		data->tx_inflight--;
+		--data->tx_seq;
+		data->tx_ntb = buf;
+	} else if (ret != 0) {
 		LOG_ERR("Failed to enqueue net_buf for 0x%02x",
 			cdc_ncm_get_bulk_in(c_data));
 		data->tx_inflight--;
@@ -1093,6 +1101,8 @@ static void usbd_cdc_ncm_update(struct usbd_class_data *const c_data,
 
 	if (data_iface == iface && alternate == 1) {
 		atomic_set_bit(&data->state, CDC_NCM_DATA_IFACE_ENABLED);
+		/* A suspended() racing with disable() may have set it again. */
+		atomic_clear_bit(&data->state, CDC_NCM_CLASS_SUSPENDED);
 		if (atomic_test_bit(&data->state, CDC_NCM_IFACE_UP)) {
 			net_if_carrier_on(data->iface);
 			/* usbd_disable() of an application thread may have run disable() between
@@ -1143,7 +1153,15 @@ static void usbd_cdc_ncm_suspended(struct usbd_class_data *const c_data)
 	const struct device *dev = usbd_class_get_private(c_data);
 	struct cdc_ncm_eth_data *data = dev->data;
 
+	/* With tx_lock held, so that a sender that tested the bit does not append after it is
+	 * set. The give wakes a sender that waits for a transfer in flight: it tests the bit
+	 * again and returns -EBUSY. A give left over after resume only ends one wait early, the
+	 * senders test their condition again and wait on.
+	 */
+	k_mutex_lock(&data->tx_lock, K_FOREVER);
 	atomic_set_bit(&data->state, CDC_NCM_CLASS_SUSPENDED);
+	k_mutex_unlock(&data->tx_lock);
+	k_sem_give(&data->sync_sem);
 }
 
 static void usbd_cdc_ncm_resumed(struct usbd_class_data *const c_data)
@@ -1152,6 +1170,12 @@ static void usbd_cdc_ncm_resumed(struct usbd_class_data *const c_data)
 	struct cdc_ncm_eth_data *data = dev->data;
 
 	atomic_clear_bit(&data->state, CDC_NCM_CLASS_SUSPENDED);
+
+	/* An NTB kept by cdc_ncm_tx_kick() goes out now, then the sender may send again. */
+	k_mutex_lock(&data->tx_lock, K_FOREVER);
+	(void)cdc_ncm_tx_kick_filled(c_data, data);
+	k_mutex_unlock(&data->tx_lock);
+	cdc_ncm_fast_tx_ready(dev, data);
 }
 
 static int usbd_cdc_ncm_ctd(struct usbd_class_data *const c_data,
@@ -1335,6 +1359,14 @@ static int cdc_ncm_send(const struct device *dev, struct net_pkt *const pkt)
 
 	k_mutex_lock(&data->tx_lock, K_FOREVER);
 
+	/* Tested with the lock held, and again after every wait below, so that no frame is appended
+	 * once CDC_NCM_CLASS_SUSPENDED is set: one kept for resume would be sent after the error.
+	 */
+	if (atomic_test_bit(&data->state, CDC_NCM_CLASS_SUSPENDED)) {
+		ret = -EBUSY;
+		goto out;
+	}
+
 	while (data->tx_ntb == NULL || !cdc_ncm_ntb_fits(data, len)) {
 		if (data->tx_ntb == NULL) {
 			data->tx_ntb = cdc_ncm_ntb_alloc(c_data, data);
@@ -1369,12 +1401,23 @@ static int cdc_ncm_send(const struct device *dev, struct net_pkt *const pkt)
 			ret = -EACCES;
 			goto out;
 		}
+
+		if (atomic_test_bit(&data->state, CDC_NCM_CLASS_SUSPENDED)) {
+			ret = -EBUSY;
+			goto out;
+		}
 	}
 
 	ret = cdc_ncm_ntb_append(data, pkt, len);
 	if (ret == 0) {
 		/* Immediately if idle, else on completion of the last one in flight. */
 		ret = cdc_ncm_tx_kick_filled(c_data, data);
+		if (ret == -EPERM) {
+			/* The USB device core refuses transfers while the bus is suspended: the
+			 * frame is in the kept NTB, resumed() queues it.
+			 */
+			ret = 0;
+		}
 	}
 
 out:
@@ -1414,6 +1457,7 @@ int usbd_cdc_ncm_send_frames(const struct device *dev, const struct usbd_cdc_ncm
 	struct usbd_class_data *c_data = data->c_data;
 	unsigned int taken = 0U;
 	int ret = 0;
+	int err;
 
 	if (!atomic_test_bit(&data->state, CDC_NCM_DATA_IFACE_ENABLED) ||
 	    !atomic_test_bit(&data->state, CDC_NCM_IFACE_UP)) {
@@ -1421,6 +1465,11 @@ int usbd_cdc_ncm_send_frames(const struct device *dev, const struct usbd_cdc_ncm
 	}
 
 	k_mutex_lock(&data->tx_lock, K_FOREVER);
+	/* With the lock held: no frame is appended once CDC_NCM_CLASS_SUSPENDED is set. */
+	if (atomic_test_bit(&data->state, CDC_NCM_CLASS_SUSPENDED)) {
+		k_mutex_unlock(&data->tx_lock);
+		return 0;
+	}
 	while (taken < n) {
 		const size_t len = (size_t)frames[taken].l1 + frames[taken].l2;
 
@@ -1438,8 +1487,9 @@ int usbd_cdc_ncm_send_frames(const struct device *dev, const struct usbd_cdc_ncm
 			if (data->tx_inflight >= CDC_NCM_SEND_NTB_BUFFERS) {
 				break;
 			}
-			if (cdc_ncm_tx_kick(c_data, data, CDC_NCM_SEND_NTB_BUFFERS) != 0) {
-				ret = taken == 0U ? -EACCES : 0;
+			err = cdc_ncm_tx_kick(c_data, data, CDC_NCM_SEND_NTB_BUFFERS);
+			if (err != 0) {
+				ret = (taken == 0U && err != -EPERM) ? -EACCES : 0;
 				break;
 			}
 			continue;
@@ -1448,7 +1498,8 @@ int usbd_cdc_ncm_send_frames(const struct device *dev, const struct usbd_cdc_ncm
 		taken++;
 	}
 	/* Immediately if idle, else on completion of the last one in flight. */
-	if (cdc_ncm_tx_kick_filled(c_data, data) != 0 && taken == 0U) {
+	err = cdc_ncm_tx_kick_filled(c_data, data);
+	if (err != 0 && err != -EPERM && taken == 0U) {
 		ret = -EACCES;
 	}
 	k_mutex_unlock(&data->tx_lock);
@@ -1463,6 +1514,10 @@ unsigned int usbd_cdc_ncm_tx_free(const struct device *dev)
 	size_t used = sizeof(struct nth16) + sizeof(struct ndp16) +
 		      (CDC_NCM_SEND_MAX_DATAGRAMS_PER_NTB + 1) * sizeof(struct ndp16_datagram);
 	unsigned int count = 0U;
+
+	if (atomic_test_bit(&data->state, CDC_NCM_CLASS_SUSPENDED)) {
+		return 0U;
+	}
 
 	k_mutex_lock(&data->tx_lock, K_FOREVER);
 	if (data->tx_ntb != NULL) {
