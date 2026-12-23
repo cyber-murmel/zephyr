@@ -11,6 +11,10 @@
 #include <zephyr/device.h>
 #include <zephyr/drivers/usb/udc.h>
 #include <usb_dwc2_hw.h>
+#ifdef CONFIG_UDC_DWC2_DESC_DMA
+#include "udc_dwc2_desc.h"
+#include "udc_dwc2_ep0.h"
+#endif
 
 /* Required by DEVICE_MMIO_NAMED_* macros */
 #define DEV_CFG(_dev) ((const struct udc_dwc2_config *)(_dev)->config)
@@ -74,6 +78,32 @@ struct dwc2_reg_backup {
 	uint32_t pcgcctl;
 };
 
+#ifdef CONFIG_UDC_DWC2_DESC_DMA
+#define DWC2_DESC_ALIGN		MAX(CONFIG_UDC_DWC2_DESC_ALIGN, 8)
+#define DWC2_EP0_BOUNCE_SIZE	ROUND_UP(64, DWC2_DESC_ALIGN)
+
+BUILD_ASSERT(IS_POWER_OF_TWO(DWC2_DESC_ALIGN), "descriptor alignment is a power of two");
+
+/* One descriptor in its own line, so that cleaning it cannot overwrite a neighbour */
+struct dwc2_desc_line {
+	struct usb_dwc2_dma_desc d;
+} __aligned(DWC2_DESC_ALIGN);
+
+/* Memory the core writes: endpoint 0 SETUP and data packets */
+struct dwc2_bounce_line {
+	uint8_t b[DWC2_EP0_BOUNCE_SIZE];
+} __aligned(DWC2_DESC_ALIGN);
+
+struct dwc2_desc_mem {
+	struct dwc2_desc_line ep0_setup[2];
+	struct dwc2_desc_line ep0_data;
+	struct dwc2_bounce_line ep0_bounce[2];
+	struct dwc2_desc_line in[CONFIG_UDC_DWC2_DESC_DMA_EPS];
+	/* Indexed by endpoint number minus one, endpoint 0 OUT has its own lines */
+	struct dwc2_desc_line out[CONFIG_UDC_DWC2_DESC_DMA_EPS - 1];
+} __aligned(DWC2_DESC_ALIGN);
+#endif
+
 /* Driver private data per instance */
 struct udc_dwc2_data {
 	DEVICE_MMIO_NAMED_RAM(core);
@@ -116,6 +146,8 @@ struct udc_dwc2_data {
 	unsigned int enumdone : 1;
 	unsigned int enumspd : 2;
 	unsigned int ignore_ep0_nakeff : 1;
+	/* Descriptor DMA, in addition to bufferdma */
+	unsigned int descdma : 1;
 	enum dwc2_suspend_type suspend_type;
 	/* Number of endpoints including control endpoint */
 	uint8_t numdeveps;
@@ -124,6 +156,16 @@ struct udc_dwc2_data {
 	/* Number of OUT endpoints including control endpoint */
 	uint8_t outeps;
 	uint8_t setup[8];
+#ifdef CONFIG_UDC_DWC2_DESC_DMA
+	/* One block per instance, defined by the instance macro */
+	struct dwc2_desc_mem *desc;
+	/* Endpoint 0 OUT lists, guarded by lock */
+	struct dwc2_ep0_state ep0;
+	/* Lists that failed (IN on bits 0-15, OUT on bits 16-31) */
+	atomic_t desc_err;
+	/* IN lists started since the TX FIFO was last flushed (bit = endpoint number) */
+	atomic_t fifo_dirty;
+#endif
 };
 
 /* Driver configuration per instance */

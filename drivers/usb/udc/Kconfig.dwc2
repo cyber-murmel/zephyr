@@ -22,6 +22,38 @@ config UDC_DWC2_DMA
 	help
 	  Enable Buffer DMA if DWC2 USB controller supports Internal DMA.
 
+config UDC_DWC2_HAS_DESC_DMA
+	bool
+	default y if SOC_SERIES_ESP32S31
+	help
+	  The core is built with descriptor DMA and the driver supports it on this SoC.
+
+config UDC_DWC2_DESC_DMA
+	bool
+	depends on UDC_DWC2_DMA && UDC_DWC2_HAS_DESC_DMA
+	help
+	  Run all endpoints of the core on descriptor lists instead of buffer DMA. One list
+	  of one descriptor is started per transfer. Isochronous endpoints are refused and
+	  hibernation is not used, because the mode is global to the core.
+
+config UDC_DWC2_DESC_DMA_EPS
+	int "Endpoint numbers served in descriptor DMA mode"
+	depends on UDC_DWC2_DESC_DMA
+	range 2 16
+	default 3
+	help
+	  Endpoint numbers 0 to this value minus 1 get descriptor memory for IN, numbers 1 to
+	  this value minus 1 for OUT. Endpoints above are refused when they are enabled.
+
+config UDC_DWC2_DESC_ALIGN
+	int
+	depends on UDC_DWC2_DESC_DMA
+	default DCACHE_LINE_SIZE if DCACHE
+	default 8
+	help
+	  Alignment and size of every descriptor line. A descriptor must not share a cache
+	  line with data the CPU writes while the core owns it.
+
 config UDC_DWC2_HIBERNATION
 	bool "DWC2 USB Hibernation support"
 	default y

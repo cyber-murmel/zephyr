@@ -47,6 +47,9 @@ enum dwc2_drv_event_type {
 	DWC2_DRV_EVT_DISABLE,
 };
 
+/* Global Multi Count: no packet count limit per transfer in descriptor DMA mode */
+#define DWC2_DESC_GMC 1U
+
 /* Get Data FIFO access register */
 #define UDC_DWC2_EP_FIFO(base, idx)	((mem_addr_t)base + 0x1000 * (idx + 1))
 
@@ -125,6 +128,14 @@ static inline bool dwc2_in_buffer_dma_mode(const struct device *dev)
 	struct udc_dwc2_data *const priv = udc_get_private(dev);
 
 	return IS_ENABLED(CONFIG_UDC_DWC2_DMA) && priv->bufferdma;
+}
+
+/* Descriptor DMA runs on top of Buffer DMA: every start function checks this first */
+static inline bool dwc2_in_desc_dma_mode(const struct device *dev)
+{
+	struct udc_dwc2_data *const priv = udc_get_private(dev);
+
+	return IS_ENABLED(CONFIG_UDC_DWC2_DESC_DMA) && priv->descdma;
 }
 
 /* Get DOEPCTLn or DIEPCTLn register address */
@@ -307,6 +318,55 @@ static bool dwc2_dma_buffer_ok_to_use(const struct device *dev, void *buf,
 
 	return true;
 }
+
+#ifdef CONFIG_UDC_DWC2_DESC_DMA
+/* Isochronous transfers need a list per frame, endpoints above the range have no memory */
+static bool dwc2_desc_ep_supported(struct udc_ep_config *const cfg)
+{
+	return USB_EP_GET_IDX(cfg->addr) < CONFIG_UDC_DWC2_DESC_DMA_EPS && !dwc2_ep_is_iso(cfg);
+}
+
+static void dwc2_desc_line_idle(struct dwc2_desc_line *const line)
+{
+	line->d.buf = 0U;
+	line->d.status = DWC2_DESC_IDLE_STATUS;
+}
+
+/* Every list idle, no failed list, no dirty FIFO. Only while the core does not run lists. */
+static void dwc2_desc_reset(const struct device *dev)
+{
+	struct udc_dwc2_data *const priv = udc_get_private(dev);
+	struct dwc2_desc_mem *const mem = priv->desc;
+
+	dwc2_desc_line_idle(&mem->ep0_setup[0]);
+	dwc2_desc_line_idle(&mem->ep0_setup[1]);
+	dwc2_desc_line_idle(&mem->ep0_data);
+
+	for (size_t i = 0; i < ARRAY_SIZE(mem->in); i++) {
+		dwc2_desc_line_idle(&mem->in[i]);
+	}
+
+	for (size_t i = 0; i < ARRAY_SIZE(mem->out); i++) {
+		dwc2_desc_line_idle(&mem->out[i]);
+	}
+
+	sys_cache_data_flush_range(mem, sizeof(*mem));
+	atomic_set(&priv->desc_err, 0);
+	atomic_set(&priv->fifo_dirty, 0);
+}
+#else
+static inline bool dwc2_desc_ep_supported(struct udc_ep_config *const cfg)
+{
+	ARG_UNUSED(cfg);
+
+	return true;
+}
+
+static inline void dwc2_desc_reset(const struct device *dev)
+{
+	ARG_UNUSED(dev);
+}
+#endif
 
 /* Can be called from ISR context */
 static int dwc2_tx_fifo_write(const struct device *dev,
@@ -1148,6 +1208,11 @@ static int udc_dwc2_ep_activate(const struct device *dev,
 		return dwc2_ep_control_enable(dev, cfg);
 	}
 
+	if (dwc2_in_desc_dma_mode(dev) && !dwc2_desc_ep_supported(cfg)) {
+		LOG_ERR("ep 0x%02x is not supported in descriptor DMA mode", cfg->addr);
+		return -ENOTSUP;
+	}
+
 	if (USB_EP_DIR_IS_OUT(cfg->addr)) {
 		/* TODO: use dwc2_get_dxepctl_reg() */
 		dxepctl_reg = (mem_addr_t)&base->out_ep[ep_idx].doepctl;
@@ -1671,7 +1736,7 @@ static int udc_dwc2_init_controller(const struct device *dev)
 	k_msleep(25);
 
 	/* Buffer DMA is always supported in Internal DMA mode.
-	 * TODO: check and support descriptor DMA if available
+	 * Descriptor DMA is probed below when CONFIG_UDC_DWC2_DESC_DMA is set.
 	 */
 	priv->bufferdma = (usb_dwc2_get_ghwcfg2_otgarch(ghwcfg2) ==
 			   USB_DWC2_GHWCFG2_OTGARCH_INTERNALDMA);
@@ -1682,13 +1747,22 @@ static int udc_dwc2_init_controller(const struct device *dev)
 		LOG_WRN("Experimental DMA enabled");
 	}
 
+	if (IS_ENABLED(CONFIG_UDC_DWC2_DESC_DMA)) {
+		priv->descdma = priv->bufferdma && (ghwcfg4 & USB_DWC2_GHWCFG4_DESCDMA) != 0U;
+		LOG_INF("Descriptor DMA %s", priv->descdma ? "enabled" : "not available");
+
+		if (priv->descdma) {
+			dwc2_desc_reset(dev);
+		}
+	}
+
 	if (ghwcfg2 & USB_DWC2_GHWCFG2_DYNFIFOSIZING) {
 		LOG_DBG("Dynamic FIFO Sizing is enabled");
 		priv->dynfifosizing = true;
 	}
 
 	if (IS_ENABLED(CONFIG_UDC_DWC2_HIBERNATION) &&
-	    ghwcfg4 & USB_DWC2_GHWCFG4_HIBERNATION) {
+	    ghwcfg4 & USB_DWC2_GHWCFG4_HIBERNATION && !dwc2_in_desc_dma_mode(dev)) {
 		LOG_INF("Hibernation enabled");
 		priv->suspend_type = DWC2_SUSPEND_HIBERNATION;
 	} else {
@@ -1747,6 +1821,11 @@ static int udc_dwc2_init_controller(const struct device *dev)
 	dcfg = sys_read32(dcfg_reg);
 
 	dcfg &= ~USB_DWC2_DCFG_DESCDMA;
+	if (dwc2_in_desc_dma_mode(dev)) {
+		dcfg |= USB_DWC2_DCFG_DESCDMA;
+		dcfg &= ~USB_DWC2_DCFG_PERSCHINTVL_MASK;
+		dcfg |= usb_dwc2_set_dcfg_perschintvl(USB_DWC2_DCFG_PERSCHINTVL_MF25);
+	}
 
 	/* Configure PHY and device speed */
 	dcfg &= ~USB_DWC2_DCFG_DEVSPD_MASK;
@@ -1795,6 +1874,10 @@ static int udc_dwc2_init_controller(const struct device *dev)
 
 	/* Configure Periodic Transfer Interrupt feature */
 	dctl = USB_DWC2_DCTL_SFTDISCON;
+	if (dwc2_in_desc_dma_mode(dev)) {
+		/* The core needs a nonzero value here and this write clears it otherwise */
+		dctl |= usb_dwc2_set_dctl_gmc(DWC2_DESC_GMC);
+	}
 	if (IS_ENABLED(CONFIG_UDC_DWC2_PTI)) {
 		dctl |= USB_DWC2_DCTL_IGNRFRMNUM;
 	}
@@ -2022,6 +2105,13 @@ static int dwc2_handle_disable(const struct device *dev)
 	 * triggering Soft Reset seems to be enough on shutdown clean up.
 	 */
 	dwc2_core_soft_reset(dev);
+	if (dwc2_in_desc_dma_mode(dev)) {
+		/* A handler may still run on the other CPU */
+		k_spinlock_key_t key = k_spin_lock(&priv->lock);
+
+		dwc2_desc_reset(dev);
+		k_spin_unlock(&priv->lock, key);
+	}
 	for (buf = udc_buf_get(cfg_out); buf; buf = udc_buf_get(cfg_out)) {
 		net_buf_unref(buf);
 	}
@@ -2257,10 +2347,18 @@ static void dwc2_on_bus_reset(const struct device *dev)
 		doepmsk |= USB_DWC2_DOEPINT_STSPHSERCVD;
 	}
 
+	if (dwc2_in_desc_dma_mode(dev)) {
+		doepmsk |= USB_DWC2_DOEPINT_BNAINTR;
+	}
+
 	sys_write32(doepmsk, (mem_addr_t)&base->doepmsk);
 
 	diepmsk = USB_DWC2_DIEPINT_INEPNAKEFF | USB_DWC2_DIEPINT_EPDISBLD |
 		  USB_DWC2_DIEPINT_XFERCOMPL;
+	if (dwc2_in_desc_dma_mode(dev)) {
+		diepmsk |= USB_DWC2_DIEPINT_BNAINTR;
+	}
+
 	sys_write32(diepmsk, (mem_addr_t)&base->diepmsk);
 
 	/* Software has to handle RxFLvl interrupt only in Completer mode */
@@ -3325,7 +3423,16 @@ static const struct udc_api udc_dwc2_api = {
 		.ghwcfg4 = DT_INST_PROP(n, ghwcfg4),				\
 	};									\
 										\
+	IF_ENABLED(CONFIG_UDC_DWC2_DESC_DMA,					\
+		   (static struct dwc2_desc_mem dwc2_desc_mem_##n;			\
+		    BUILD_ASSERT(CONFIG_UDC_DWC2_DESC_DMA_EPS <=			\
+				 MIN(DT_INST_PROP(n, num_in_eps),			\
+				     DT_INST_PROP(n, num_out_eps)),			\
+				 "too many descriptor DMA endpoints");))			\
+										\
 	static struct udc_dwc2_data udc_priv_##n = {				\
+		IF_ENABLED(CONFIG_UDC_DWC2_DESC_DMA,				\
+			   (.desc = &dwc2_desc_mem_##n,))			\
 	};									\
 										\
 	static struct udc_data udc_data_##n = {					\
