@@ -314,6 +314,15 @@ static uint16_t cdc_ncm_get_bulk_in_mps(struct usbd_class_data *const c_data)
 	return 64U;
 }
 
+/* The host ends its read of an NTB on a short packet or after the NTB input
+ * size (dwNtbInMaxSize as advertised). An NTB of exactly that size needs no
+ * ZLP, any other whole number of packets does.
+ */
+static bool cdc_ncm_ntb_needs_zlp(const size_t len, const uint16_t mps)
+{
+	return len < CDC_NCM_SEND_NTB_MAX_SIZE && len % mps == 0;
+}
+
 static uint8_t cdc_ncm_get_bulk_out(struct usbd_class_data *const c_data)
 {
 	struct usbd_context *uds_ctx = usbd_class_get_ctx(c_data);
@@ -810,7 +819,7 @@ static int cdc_ncm_tx_kick(struct usbd_class_data *const c_data,
 	ntb->nth.wSequence = sys_cpu_to_le16(++data->tx_seq);
 	ntb->nth.wBlockLength = sys_cpu_to_le16(buf->len);
 
-	if (buf->len % cdc_ncm_get_bulk_in_mps(c_data) == 0) {
+	if (cdc_ncm_ntb_needs_zlp(buf->len, cdc_ncm_get_bulk_in_mps(c_data))) {
 		udc_ep_buf_set_zlp(buf);
 	}
 
