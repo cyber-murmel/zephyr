@@ -1055,6 +1055,7 @@ static void usbd_cdc_ncm_update(struct usbd_class_data *const c_data,
 
 	if (data_iface == iface && alternate == 0) {
 		atomic_clear_bit(&data->state, CDC_NCM_DATA_IFACE_ENABLED);
+		net_if_carrier_off(data->iface);
 		cdc_ncm_tx_drop(data);
 		data->tx_seq = 0;
 		data->rx_seq = 0;
@@ -1062,6 +1063,19 @@ static void usbd_cdc_ncm_update(struct usbd_class_data *const c_data,
 
 	if (data_iface == iface && alternate == 1) {
 		atomic_set_bit(&data->state, CDC_NCM_DATA_IFACE_ENABLED);
+		if (atomic_test_bit(&data->state, CDC_NCM_IFACE_UP)) {
+			net_if_carrier_on(data->iface);
+			/* usbd_disable() of an application thread may have run disable() between
+			 * the two tests, with the carrier still off: take it down again. What this
+			 * does not cover: disable() running completely before the stack enables
+			 * the endpoints and calls update() leaves the bit set. Only serialising
+			 * usbd_disable() with the USB device thread would close that.
+			 */
+			if (!atomic_test_bit(&data->state, CDC_NCM_DATA_IFACE_ENABLED)) {
+				net_if_carrier_off(data->iface);
+			}
+		}
+
 		data->if_state = IF_STATE_INIT;
 		(void)k_work_reschedule(&data->notif_work, K_MSEC(100));
 		ret = cdc_ncm_out_start(c_data);
@@ -1083,11 +1097,17 @@ static void usbd_cdc_ncm_disable(struct usbd_class_data *const c_data)
 
 	atomic_clear_bit(&data->state, CDC_NCM_DATA_IFACE_ENABLED);
 	atomic_clear_bit(&data->state, CDC_NCM_CLASS_SUSPENDED);
+	net_if_carrier_off(data->iface);
 	cdc_ncm_tx_drop(data);
 
 	LOG_INF("Disabled %s", c_data->name);
 }
 
+/* The carrier stays on while suspended: the host keeps alternate 1 selected and resumes into it, so
+ * dropping it would make every consumer of the interface down event renew its addresses. The cost:
+ * a cable pull that the controller reports as a plain suspend (no reset, no alternate 0) leaves the
+ * carrier on until the next bus reset.
+ */
 static void usbd_cdc_ncm_suspended(struct usbd_class_data *const c_data)
 {
 	const struct device *dev = usbd_class_get_private(c_data);
@@ -1490,9 +1510,9 @@ static int cdc_ncm_iface_start(const struct device *dev, struct net_if *iface)
 	LOG_DBG("Start interface %d", net_if_get_by_iface(iface));
 
 	atomic_set_bit(&data->state, CDC_NCM_IFACE_UP);
-	net_if_carrier_on(iface);
 
 	if (atomic_test_bit(&data->state, CDC_NCM_DATA_IFACE_ENABLED)) {
+		net_if_carrier_on(iface);
 		(void)k_work_reschedule(&data->notif_work, K_MSEC(1));
 	}
 
