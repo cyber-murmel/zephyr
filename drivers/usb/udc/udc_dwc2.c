@@ -724,7 +724,11 @@ static int dwc2_handle_evt_din(const struct device *dev,
 		return dwc2_tx_fifo_write(dev, cfg, buf);
 	}
 
-	if (cfg->addr == USB_CONTROL_EP_IN && udc_ep_buf_has_zlp(buf)) {
+	/* Terminate the transfer with a separate zero-length packet. Not for
+	 * isochronous endpoints: a packet is sent in every (micro-)frame, so
+	 * an extra empty one would only take a frame slot and delay the data.
+	 */
+	if (!dwc2_ep_is_iso(cfg) && udc_ep_buf_has_zlp(buf)) {
 		udc_ep_buf_clear_zlp(buf);
 		return dwc2_tx_fifo_write(dev, cfg, buf);
 	}
@@ -1407,6 +1411,11 @@ static int udc_dwc2_ep_enqueue(const struct device *dev,
 			/* Get rid of all dirty cache lines */
 			sys_cache_data_invd_range(buf->data, net_buf_tailroom(buf));
 		}
+	}
+
+	if (USB_EP_DIR_IS_IN(cfg->addr) && buf->len == 0U) {
+		/* An empty buffer is sent as a ZLP anyway, do not add another */
+		udc_ep_buf_clear_zlp(buf);
 	}
 
 	udc_buf_put(cfg, buf);
