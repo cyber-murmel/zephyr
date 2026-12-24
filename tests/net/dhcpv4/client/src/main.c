@@ -350,6 +350,7 @@ static uint32_t request_xid;
 static int discovers_to_drop;
 static int discovers_seen;
 static uint32_t discover_xids[4];
+static int64_t last_discover_ms;
 static bool strict_dhcp_server;
 static bool discover_req_included_dns;
 static bool init_reboot_req_included_dns;
@@ -464,6 +465,7 @@ static void dhcp_test_reset_iface(struct net_if *iface)
 	discovers_to_drop = 0;
 	discovers_seen = 0;
 	memset(discover_xids, 0, sizeof(discover_xids));
+	last_discover_ms = 0;
 	strict_dhcp_server = false;
 	discover_req_included_dns = false;
 	init_reboot_req_included_dns = false;
@@ -918,6 +920,7 @@ static int tester_send(const struct device *dev, struct net_pkt *pkt)
 			discover_xids[discovers_seen] = msg.xid;
 		}
 		discovers_seen++;
+		last_discover_ms = k_uptime_get();
 
 		if (discovers_to_drop > 0) {
 			/* Say nothing, so that the client retransmits. */
@@ -1590,6 +1593,60 @@ ZTEST(dhcpv4_tests, test_discover_retransmission_keeps_xid)
 			      "0x%08x; a retransmission is the same transaction",
 			      i, discover_xids[i], discover_xids[0]);
 	}
+}
+
+/* Wait for the number of discovers seen to pass count, return when the last
+ * one went out.
+ */
+static int64_t wait_for_discover(int count, k_timeout_t timeout)
+{
+	k_timepoint_t end = sys_timepoint_calc(timeout);
+
+	while (discovers_seen <= count && !sys_timepoint_expired(end)) {
+		k_sleep(K_MSEC(10));
+	}
+
+	zassert_true(discovers_seen > count, "No discover after %d", count);
+
+	return last_discover_ms;
+}
+
+ZTEST(dhcpv4_tests, test_link_change_restarts_discover_backoff)
+{
+	struct net_if *iface;
+	int64_t first;
+	int64_t second;
+	int seen;
+
+	iface = net_if_get_first_by_type(&NET_L2_GET_NAME(DUMMY));
+	zassert_not_null(iface, "Interface not available");
+
+	/* No server on the first link: let the backoff grow to its maximum. */
+	discovers_to_drop = INT_MAX;
+	net_dhcpv4_start(iface);
+	k_sleep(K_SECONDS(4 + 8 + 16 + 32 + 64 + 10));
+	zassert_true(discovers_seen >= 5, "Backoff did not grow, %d discover(s)",
+		     discovers_seen);
+
+	zassert_ok(net_if_down(iface), "Failed to bring interface down");
+	k_sleep(K_MSEC(100));
+	seen = discovers_seen;
+	zassert_ok(net_if_up(iface), "Failed to bring interface up");
+
+	/* No answer to the discover sent on link up either. The next one
+	 * must follow after the initial interval of four seconds, give or
+	 * take one second of randomisation and the polling step, not after
+	 * the maximum of 64.
+	 */
+	first = wait_for_discover(seen, K_SECONDS(2));
+	second = wait_for_discover(seen + 1, K_SECONDS(70));
+
+	zassert_between_inclusive(second - first, 3000, 5100,
+				  "Next discover after %lld ms, expected about 4000",
+				  second - first);
+
+	discovers_to_drop = 0;
+	net_dhcpv4_stop(iface);
 }
 
 /* Bind with a lease short enough to reach RENEWING and REBINDING within

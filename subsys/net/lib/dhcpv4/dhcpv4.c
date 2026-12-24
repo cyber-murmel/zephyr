@@ -1927,9 +1927,12 @@ static void dhcpv4_iface_event_handler(struct net_mgmt_event_callback *cb,
 	if (mgmt_event == NET_EVENT_IF_DOWN) {
 		NET_DBG("Interface %p going down", iface);
 
-		if (dhcpv4_has_bound_addr(iface)) {
-			iface->config.dhcpv4.attempts = 0U;
+		/* A back-off grown on the link being left says nothing about
+		 * the next one, bound or not.
+		 */
+		iface->config.dhcpv4.attempts = 0U;
 
+		if (dhcpv4_has_bound_addr(iface)) {
 			/* Whichever of the two, what follows is a new exchange
 			 * rather than a continuation of the one that granted
 			 * the lease being left behind.
