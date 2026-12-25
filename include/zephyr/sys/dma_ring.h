@@ -18,6 +18,7 @@
 #include <stdint.h>
 
 #include <zephyr/sys/barrier.h>
+#include <zephyr/sys/util_macro.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -203,9 +204,16 @@ static inline void dma_ring_init(struct dma_ring *ring, uint16_t size)
  * @param size Number of slots.
  *
  * @return @p idx + 1, or 0 after the last slot.
+ *
+ * With a @p size that is a constant power of two after inlining this is one add and one mask,
+ * otherwise an add, a compare and a select; the result is the same.
  */
 static inline uint16_t dma_ring_next(uint16_t idx, uint16_t size)
 {
+	if (__builtin_constant_p(size) && IS_POWER_OF_TWO(size)) {
+		return (uint16_t)((idx + 1U) & (size - 1U));
+	}
+
 	return ((uint16_t)(idx + 1U) >= size) ? 0U : (uint16_t)(idx + 1U);
 }
 

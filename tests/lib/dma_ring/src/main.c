@@ -70,6 +70,42 @@ ZTEST(dma_ring, test_next_wraps)
 	zassert_equal(dma_ring_next(1, 2), 0);
 }
 
+/* A size the compiler cannot see through takes the compare path. */
+static volatile uint16_t runtime_size;
+
+ZTEST(dma_ring, test_next_constant_power_of_two)
+{
+	for (uint16_t idx = 0; idx < 64; idx++) {
+		zassert_equal(dma_ring_next(idx, 64), (idx + 1) % 64);
+	}
+	for (uint16_t idx = 0; idx < 4; idx++) {
+		zassert_equal(dma_ring_next(idx, 4), (idx + 1) % 4);
+	}
+	zassert_equal(dma_ring_next(0, 1), 0);
+	zassert_equal(dma_ring_next(0x7fff, 0x8000), 0);
+}
+
+ZTEST(dma_ring, test_next_constant_other_size)
+{
+	for (uint16_t idx = 0; idx < 6; idx++) {
+		zassert_equal(dma_ring_next(idx, 6), (idx + 1) % 6);
+	}
+	for (uint16_t idx = 0; idx < 100; idx++) {
+		zassert_equal(dma_ring_next(idx, 100), (idx + 1) % 100);
+	}
+}
+
+ZTEST(dma_ring, test_next_runtime_size)
+{
+	for (uint16_t size = 1; size <= 70; size++) {
+		runtime_size = size;
+		for (uint16_t idx = 0; idx < size; idx++) {
+			zassert_equal(dma_ring_next(idx, runtime_size), (idx + 1) % size,
+				      "idx %u size %u", idx, size);
+		}
+	}
+}
+
 ZTEST(dma_ring, test_one_slot_stays_empty)
 {
 	for (int i = 0; i < SLOTS - 1; i++) {
