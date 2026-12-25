@@ -16,6 +16,7 @@ LOG_MODULE_REGISTER(dwmac_core, CONFIG_ETHERNET_LOG_LEVEL);
 #include <zephyr/net/ethernet.h>
 #include <zephyr/net/phy.h>
 #include <zephyr/sys/barrier.h>
+#include <zephyr/sys/dma_ring.h>
 #include <zephyr/sys/device_mmio.h>
 #include <ethernet/eth_stats.h>
 
@@ -231,12 +232,8 @@ static DWMAC_TX_FUNC int dwmac_send(const struct device *dev, struct net_pkt *pk
 
 		p->tx_desc_head = d_idx;
 
-		barrier_dmem_fence_full();
-
 		d = &p->tx_descs[first_d_idx];
-		d->des0 |= des0_flags;
-
-		barrier_dmem_fence_full();
+		dma_ring_give(&d->des0, d->des0 | des0_flags);
 		DWMAC_REG_WRITE(DWMAC_DMATPDR, 0);
 	}
 
