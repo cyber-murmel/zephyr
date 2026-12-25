@@ -29,8 +29,6 @@ LOG_MODULE_REGISTER(dwmac_core, CONFIG_ETHERNET_LOG_LEVEL);
 #define RX_STATS_POLL 256U
 #define TX_AVAIL_WAIT K_MSEC(1)
 
-#define INC_WRAP(idx, size) ((idx) = ((idx) + 1) % (size))
-
 #define TDES0_OWN BIT(31)
 #define TDES0_IC  BIT(30)
 #define TDES0_LS  BIT(29)
@@ -213,7 +211,7 @@ static DWMAC_TX_FUNC int dwmac_send(const struct device *dev, struct net_pkt *pk
 			}
 
 			des0_flags = TDES0_OWN | flags_default;
-			INC_WRAP(d_idx, NB_TX_DESCS);
+			d_idx = dma_ring_next(d_idx, NB_TX_DESCS);
 
 			if (frag->frags == NULL) {
 				d->des0 |= TDES0_LS;
@@ -288,14 +286,14 @@ DWMAC_TX_FUNC int dwmac_send_frames(const struct device *dev, const struct dwmac
 			p->tx_cb[d_idx].done = f[k].done;
 			p->tx_cb[d_idx].arg = f[k].arg;
 			p->tx_cb[d_idx].raw = true;
-			INC_WRAP(d_idx, NB_TX_DESCS);
+			d_idx = dma_ring_next(d_idx, NB_TX_DESCS);
 		}
 		p->tx_desc_head = d_idx;
 		barrier_dmem_fence_full();
 		d_idx = first_d_idx;
 		for (unsigned int k = 0; k < got; k++) {
 			p->tx_descs[d_idx].des0 |= TDES0_OWN;
-			INC_WRAP(d_idx, NB_TX_DESCS);
+			d_idx = dma_ring_next(d_idx, NB_TX_DESCS);
 		}
 		barrier_dmem_fence_full();
 		DWMAC_REG_WRITE(DWMAC_DMATPDR, 0);
@@ -337,7 +335,8 @@ static DWMAC_TX_FUNC void dwmac_tx_release(const struct device *dev)
 	uint32_t des0;
 
 	key = k_spin_lock(&p->spinlock);
-	for (d_idx = p->tx_desc_tail; d_idx != p->tx_desc_head; INC_WRAP(d_idx, NB_TX_DESCS)) {
+	for (d_idx = p->tx_desc_tail; d_idx != p->tx_desc_head;
+	     d_idx = dma_ring_next(d_idx, NB_TX_DESCS)) {
 		d = &p->tx_descs[d_idx];
 		des0 = d->des0;
 
@@ -625,7 +624,7 @@ static DWMAC_RX_FUNC void dwmac_receive(const struct device *dev)
 #endif
 
 	for (d_idx = p->rx_desc_tail; d_idx != p->rx_desc_head;
-	     INC_WRAP(d_idx, NB_RX_DESCS), num_frags++) {
+	     d_idx = dma_ring_next(d_idx, NB_RX_DESCS), num_frags++) {
 		d = &p->rx_descs[d_idx];
 		des0 = d->des0;
 
@@ -745,7 +744,7 @@ static void dwmac_rx_refill_desc(const struct device *dev, struct net_buf *frag)
 
 	d->des0 = RDES0_OWN;
 
-	INC_WRAP(d_idx, NB_RX_DESCS);
+	d_idx = dma_ring_next(d_idx, NB_RX_DESCS);
 	p->rx_desc_head = d_idx;
 	DWMAC_REG_WRITE(DWMAC_DMARPDR, 0);
 
