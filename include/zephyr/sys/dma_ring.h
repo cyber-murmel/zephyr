@@ -17,6 +17,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <zephyr/toolchain.h>
 #include <zephyr/sys/barrier.h>
 #include <zephyr/sys/util_macro.h>
 
@@ -154,7 +155,7 @@ extern "C" {
  * implementation it is MEMW. Elsewhere it is barrier_dmem_fence_full()
  * behind a compiler barrier.
  */
-static inline void dma_ring_fence(void)
+static ALWAYS_INLINE void dma_ring_fence(void)
 {
 #if defined(__riscv) && defined(CONFIG_RISCV_ISA_BASE_FENCE)
 	__asm__ volatile("fence iorw, iorw" ::: "memory");
@@ -208,7 +209,7 @@ static inline void dma_ring_init(struct dma_ring *ring, uint16_t size)
  * With a @p size that is a constant power of two after inlining this is one add and one mask,
  * otherwise an add, a compare and a select; the result is the same.
  */
-static inline uint16_t dma_ring_next(uint16_t idx, uint16_t size)
+static ALWAYS_INLINE uint16_t dma_ring_next(uint16_t idx, uint16_t size)
 {
 	if (__builtin_constant_p(size) && IS_POWER_OF_TWO(size)) {
 		return (uint16_t)((idx + 1U) & (size - 1U));
@@ -254,7 +255,7 @@ static inline bool dma_ring_is_full(const struct dma_ring *ring)
  * @param owner_word Word of the descriptor that holds the owner bit.
  * @param value Complete new content of that word.
  */
-static inline void dma_ring_give(volatile uint32_t *owner_word, uint32_t value)
+static ALWAYS_INLINE void dma_ring_give(volatile uint32_t *owner_word, uint32_t value)
 {
 	dma_ring_fence();
 	*owner_word = value;
@@ -331,7 +332,7 @@ static inline void dma_ring_give_batch(const struct dma_ring *ring, void *slots,
  *
  * @return The content of the word.
  */
-static inline uint32_t dma_ring_take(const volatile uint32_t *owner_word)
+static ALWAYS_INLINE uint32_t dma_ring_take(const volatile uint32_t *owner_word)
 {
 	uint32_t value = *owner_word;
 
