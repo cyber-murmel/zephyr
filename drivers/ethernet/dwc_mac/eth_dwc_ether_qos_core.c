@@ -18,6 +18,7 @@ LOG_MODULE_REGISTER(LOG_MODULE_NAME);
 #include <zephyr/net/ethernet.h>
 #include <zephyr/net/phy.h>
 #include <zephyr/sys/barrier.h>
+#include <zephyr/sys/dma_ring.h>
 #include <ethernet/eth_stats.h>
 
 #include "eth_dwmac_priv.h"
@@ -46,9 +47,6 @@ LOG_MODULE_REGISTER(LOG_MODULE_NAME);
  * Beyond that we'll drop the packet.
  */
 #define TX_AVAIL_WAIT K_MSEC(1)
-
-/* descriptor index iterators */
-#define INC_WRAP(idx, size) ((idx) = ((idx) + 1) % (size))
 
 /*
  * Descriptor physical location .
@@ -219,7 +217,7 @@ static int dwmac_send(const struct device *dev, struct net_pkt *pkt)
 		/* clear the FD flag on subsequent descriptors */
 		des3_flags &= ~TDES3_FD;
 
-		INC_WRAP(d_idx, NB_TX_DESCS);
+		d_idx = dma_ring_next(d_idx, NB_TX_DESCS);
 
 		if (frag->frags == NULL) {
 			/* set LD flag on last descriptor */
@@ -251,7 +249,7 @@ static void dwmac_tx_release(const struct device *dev)
 
 	for (d_idx = p->tx_desc_tail;
 	     d_idx != p->tx_desc_head;
-	     INC_WRAP(d_idx, NB_TX_DESCS), k_sem_give(&p->free_tx_descs)) {
+	     d_idx = dma_ring_next(d_idx, NB_TX_DESCS), k_sem_give(&p->free_tx_descs)) {
 
 		LOG_DBG("desc sem/tail/head=%d/%d/%d",
 			k_sem_count_get(&p->free_tx_descs),
@@ -308,7 +306,7 @@ static void dwmac_receive(const struct device *dev)
 	unsigned int num_frags = 0U;
 
 	for (d_idx = p->rx_desc_tail; d_idx != p->rx_desc_head;
-	     INC_WRAP(d_idx, NB_RX_DESCS), num_frags++) {
+	     d_idx = dma_ring_next(d_idx, NB_RX_DESCS), num_frags++) {
 
 		LOG_DBG("desc sem/tail/head=%d/%d/%d",
 			k_sem_count_get(&p->free_rx_descs),
@@ -437,7 +435,7 @@ static void dwmac_rx_refill_desc(const struct device *dev, struct net_buf *frag)
 	barrier_dmem_fence_full();
 
 	/* advance to the next descriptor */
-	INC_WRAP(d_idx, NB_RX_DESCS);
+	d_idx = dma_ring_next(d_idx, NB_RX_DESCS);
 	p->rx_desc_head = d_idx;
 
 	/* lastly notify the hardware */
